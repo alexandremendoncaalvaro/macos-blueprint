@@ -1347,4 +1347,23 @@ main() {
   print_summary
 }
 
+# Recovery runs before regular provisioning creates files the profile restores.
+if [[ "${1:-}" == --profile ]]; then
+  if [[ "$#" != 2 || ! "$2" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]]; then
+    printf '%s\n' 'Usage: bootstrap.sh --profile OWNER/REPO' >&2
+    exit 1
+  fi
+  step_xcode
+  if ! command -v brew >/dev/null && [[ -x "$(brew_prefix)/bin/brew" ]]; then
+    eval "$("$(brew_prefix)/bin/brew" shellenv)"
+  fi
+  step_homebrew
+  missing=()
+  for tool in gh age; do
+    if ! command -v "$tool" >/dev/null; then missing+=("$tool"); fi
+  done
+  if [[ -n "${missing[0]:-}" ]]; then brew install "${missing[@]}"; fi
+  exec /bin/bash "$DOTFILES/scripts/mac-profile.sh" sync "$2"
+fi
+
 main

@@ -41,6 +41,28 @@ cd ~/dotfiles && ./bootstrap.sh
 ./bootstrap.sh
 ```
 
+## Recovering a cloud profile
+
+Store the Mac profile in a dedicated private GitHub repository with an initial commit. The backup command uploads an age-encrypted release asset. Keep the archive passphrase and the GitHub sign-in factors accessible outside the Mac.
+
+```bash
+mac profile backup OWNER/REPO
+mac profile verify OWNER/REPO
+```
+
+The backup includes the local dotfiles checkout and the access files listed in [recover-access.sh](scripts/recover-access.sh). Verification downloads, decrypts and restores the profile into an isolated temporary home on the Mac's FileVault-protected Data volume. Keychain items, passkeys and app data recover through their own services.
+
+On a fresh Mac, enable FileVault and mount any data disk used by your bootstrap. Clone this public repository into `~/macos-blueprint-recovery` so the restored checkout can occupy `~/dotfiles`. Run the bootstrap before setting up local shell configuration:
+
+```bash
+~/macos-blueprint-recovery/bootstrap.sh --profile OWNER/REPO
+```
+
+The bootstrap installs the prerequisites and opens a GitHub browser login. Complete the sign-in and enter the age passphrase when prompted. If macOS prompts to install the Xcode Command Line Tools, finish the installer and run the same command again. The initial GitHub CLI configuration is temporary and kept separate from the credentials being restored. Recovery stops before copying if an existing destination differs from the profile.
+
+After recovery, the restored checkout runs normal provisioning and exposes the `mac` alias. The same recovery entry point is available as `mac sync --profile OWNER/REPO`.
+
+
 ## The `mac` CLI
 
 After bootstrap, the `mac` command (alias for `scripts/dotfiles.sh`) is available in every shell.

@@ -5,6 +5,8 @@
 
 # System / CLI
 brew "git"
+brew "age"
+brew "gh"
 brew "mise"                     # toolchain manager (node, python, go, ...)
 brew "uv"                       # python env & package manager
 brew "starship"                 # shell prompt

@@ -57,6 +57,9 @@ ${BOLD}System:${RESET}
   mac status                                   Quick health check
   mac check                                    Full diagnostic (no changes)
   mac sync                                     Apply all fixes
+  mac sync --profile OWNER/REPO                 Restore the cloud profile, then apply
+  mac profile backup OWNER/REPO                 Encrypt and upload the current profile
+  mac profile verify OWNER/REPO                 Test restoration in an isolated home
   mac cleanup                                  Remove caches and unused packages
   mac disk                                     Analyze disk usage (mole)
   mac uninstall [app]                          Remove app + leftover files (mole)
@@ -348,7 +351,8 @@ case "$1" in
   list)       cmd_list ;;
   status)     cmd_status ;;
   check)      exec "$DOTFILES/bootstrap.sh" --check ;;
-  sync)       exec "$DOTFILES/bootstrap.sh" ;;
+  sync)       shift; exec "$DOTFILES/bootstrap.sh" "$@" ;;
+  profile)    shift; exec /bin/bash "$DOTFILES/scripts/mac-profile.sh" "$@" ;;
   lock)       update_lock ;;
   update)     cmd_update ;;
   cleanup)    cmd_cleanup ;;
