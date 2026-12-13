@@ -4,6 +4,7 @@ set -euo pipefail
 access_paths=(
   dotfiles .dotfiles.local .gitconfig.local .zprofile .zshrc
   .ssh .aws .kube .gnupg .npmrc .netrc .git-credentials
+  .config/macos-blueprint/packages.json
   .config/gh .config/git .config/rclone .config/gcloud
   .docker/config.json .wrangler
 )

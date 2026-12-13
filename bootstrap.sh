@@ -147,6 +147,11 @@ step_brewbundle() {
     return
   fi
 
+  if ! $CHECK_ONLY; then
+    /usr/bin/python3 "$DOTFILES/scripts/packages.py" apps refresh
+  fi
+  local selection
+  selection=$(/usr/bin/python3 "$DOTFILES/scripts/packages.py" manifest)
   local developer
   developer=$(xcode-select -p 2>/dev/null || true)
   if [[ -z "$developer" || ! -x "$developer/usr/bin/xcodebuild" ]]; then
@@ -154,7 +159,7 @@ step_brewbundle() {
     info "SwiftLint skipped until full Xcode is selected."
   fi
 
-  if brew bundle check --file="$brewfile" --no-upgrade &>/dev/null; then
+  if brew bundle check --file=- --no-upgrade <<< "$selection" &>/dev/null; then
     ok "All packages satisfied"
     return
   fi
@@ -162,7 +167,7 @@ step_brewbundle() {
   if $CHECK_ONLY; then
     # In check mode, show exactly what is missing.
     local missing_output
-    missing_output="$(brew bundle check --file="$brewfile" --no-upgrade --verbose 2>&1 | grep -Ei 'not installed|needs to be (installed|upgraded)|^→' || true)"
+    missing_output="$(brew bundle check --file=- --no-upgrade --verbose <<< "$selection" 2>&1 | grep -Ei 'not installed|needs to be (installed|upgraded)|^→' || true)"
     if [[ -n "$missing_output" ]]; then
       while IFS= read -r line; do
         [[ -n "$line" ]] && record_warning "$line"
@@ -174,7 +179,7 @@ step_brewbundle() {
   fi
 
   require_install_space
-  if ! brew bundle install --file="$brewfile" --no-upgrade; then
+  if ! brew bundle install --file=- --no-upgrade <<< "$selection"; then
     record_error "brew bundle install failed"
     return
   fi

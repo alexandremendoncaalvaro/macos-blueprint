@@ -1,8 +1,8 @@
 import * as p from '@clack/prompts';
 import pc from 'picocolors';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { runLive } from './exec.js';
-import { DOTFILES, BREWFILE } from './config.js';
+import { DOTFILES } from './config.js';
 
 const MAC = `${DOTFILES}/scripts/dotfiles.sh`;
 
@@ -11,8 +11,8 @@ export async function packagesMenu() {
     const action = await p.select({
       message: 'Package management',
       options: [
-        { value: 'add',    label: 'Add',    hint: 'install and track a new package' },
-        { value: 'remove', label: 'Remove', hint: 'uninstall and untrack' },
+        { value: 'add',    label: 'Add',    hint: 'install for this Mac' },
+        { value: 'remove', label: 'Remove', hint: 'remove on this Mac only' },
         { value: 'list',   label: 'List',   hint: 'show all tracked packages' },
         { value: 'back',   label: pc.dim('\u2190 Back') },
       ],
@@ -101,7 +101,7 @@ async function listPackages() {
 
 function parseBrewfile() {
   try {
-    const content = readFileSync(BREWFILE, 'utf-8');
+    const content = execFileSync(MAC, ['manifest'], { encoding: 'utf8' });
     const packages = [];
     for (const line of content.split('\n')) {
       const match = line.match(/^(brew|cask|vscode)\s+"([^"]+)"/);

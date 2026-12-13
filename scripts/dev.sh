@@ -704,7 +704,7 @@ dev_sync_ext() {
   [[ ! -f "$code_settings" ]] && { fail "VSCode settings not found at $code_settings"; return 1; }
 
   local exts
-  exts=$(grep '^vscode "' "$DOTFILES/Brewfile" \
+  exts=$(/usr/bin/python3 "$DOTFILES/scripts/packages.py" manifest | awk '/^vscode /' \
          | sed 's/vscode "//;s/".*//' \
          | jq -R . | jq -s .)
 

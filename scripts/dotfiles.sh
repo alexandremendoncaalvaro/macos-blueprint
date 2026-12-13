@@ -3,9 +3,9 @@
 # mac — single entry point for managing macOS system state
 #
 # Usage:
-#   mac add <name>             Install and track in Brewfile
-#   mac remove <name>          Uninstall and remove from Brewfile
-#   mac list                   Show everything tracked in Brewfile
+#   mac add <name>             Install for this Mac
+#   mac remove <name>          Remove on this Mac
+#   mac list                   Show effective packages
 #   mac status                 Quick health check
 #   mac check                  Full bootstrap --check
 #   mac sync                   Full bootstrap apply
@@ -17,7 +17,7 @@
 set -euo pipefail
 
 DOTFILES="$(cd "$(/usr/bin/dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BREWFILE="$DOTFILES/Brewfile"
+packages() { /usr/bin/python3 "$DOTFILES/scripts/packages.py" "$@"; }
 LOCKSCRIPT="$DOTFILES/scripts/brew-lock.py"
 
 # Machine-local config (per-machine settings, not versioned)
@@ -34,7 +34,7 @@ if [[ -f "$HOME/.dotfiles.local" ]]; then
   }
 fi
 
-RED='\033[1;31m'; GREEN='\033[1;32m'; YELLOW='\033[1;33m'
+RED='\033[1;31m'; GREEN='\033[1;32m'
 BLUE='\033[1;34m'; BOLD='\033[1m'; RESET='\033[0m'
 
 usage() {
@@ -48,6 +48,14 @@ ${BOLD}Package management:${RESET}
   mac add <name> [--cask|--formula|--vscode]   Install and track
   mac remove <name>                            Uninstall and untrack
   mac list                                     Show tracked packages
+  mac remember [machine]                       Capture apps locally or link to private mac-recovery
+  mac apps                                     Show base, shared and personal choices
+  mac apps restore <machine>                   Restore private choices before sync
+  mac apps share <app>                         Share an existing personal package
+  mac apps unshare <app>                       Stop sharing without uninstalling
+  mac apps push                                Retry a private profile upload
+  mac add <name> --global                      Share with linked Macs
+  mac manifest                                 Print the effective Brewfile
   mac update                                   Upgrade all + refresh inventory
   mac update kit                               Fast-forward the kit only
   mac update all                               Update kit, sync, upgrade and check
@@ -92,8 +100,10 @@ update_lock() {
 detect_type() {
   local name="$1"
 
-  local declared
-  declared=$(awk -v pkg="\"$name\"" '$2 == pkg { print $1; exit }' "$BREWFILE")
+  local declared selection
+  selection=$(packages manifest)
+  selection+=$'\n'$(cat "$DOTFILES/Brewfile")
+  declared=$(awk -v pkg="\"$name\"" '$2 == pkg { print $1; exit }' <<< "$selection")
   case "$declared" in
     brew) echo formula; return ;;
     cask|vscode) echo "$declared"; return ;;
@@ -117,20 +127,22 @@ validate_package() {
 }
 
 cmd_add() {
-  local name="" type=""
+  local name="" type="" scope=add
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --global) scope=global; shift ;;
       --cask)    type="cask"; shift ;;
       --formula) type="formula"; shift ;;
       --vscode)  type="vscode"; shift ;;
-      *)         name="$1"; shift ;;
+      *)         [[ -z "$name" ]] || usage; name="$1"; shift ;;
     esac
   done
 
   [[ -z "$name" ]] && { echo "Usage: mac add <name> [--cask|--formula|--vscode]"; exit 1; }
 
   validate_package "$name"
+  packages validate "$scope"
   [[ -z "$type" ]] && type=$(detect_type "$name")
 
   if [[ "$type" == "unknown" ]]; then
@@ -151,13 +163,7 @@ cmd_add() {
     vscode)  code --install-extension "$name" ;;
   esac
 
-  if grep -Fq "${keyword} \"$name\"" "$BREWFILE" 2>/dev/null; then
-    printf "${YELLOW}Already in Brewfile: %s \"%s\"${RESET}\n" "$keyword" "$name"
-  else
-    echo "${keyword} \"${name}\"" >> "$BREWFILE"
-    printf "${GREEN}Added to Brewfile: %s \"%s\"${RESET}\n" "$keyword" "$name"
-  fi
-
+  packages "$scope" "$keyword" "$name"
   update_lock
 }
 
@@ -167,7 +173,9 @@ cmd_remove() {
   [[ -z "$name" ]] && { echo "Usage: mac remove <name>"; exit 1; }
 
   validate_package "$name"
-  local type keyword tmp
+  local type keyword
+  [[ $# == 1 ]] || { echo "Use mac apps unshare <name> to stop sharing." >&2; return 1; }
+  packages validate remove
   type=$(detect_type "$name")
   case "$type" in
     formula) keyword=brew; brew uninstall "$name" ;;
@@ -175,30 +183,30 @@ cmd_remove() {
     vscode) keyword=vscode; code --uninstall-extension "$name" ;;
     *) printf 'Unknown package %s\n' "$name" >&2; return 1 ;;
   esac
-  tmp=$(mktemp "$BREWFILE.XXXXXX")
-  awk -v key="$keyword" -v pkg="\"$name\"" '$1 != key || $2 != pkg' "$BREWFILE" > "$tmp"
-  mv "$tmp" "$BREWFILE"
+  packages remove "$keyword" "$name"
   update_lock
 }
 
 # ── List ────────────────────────────────────────────────────────────────────
 cmd_list() {
+  local selection
+  selection=$(packages manifest)
   printf "${BOLD}Formulae:${RESET}\n"
-  grep '^brew ' "$BREWFILE" | sed 's/brew "//;s/".*/  /' | while read -r pkg; do
+  awk '/^brew /' <<< "$selection" | sed 's/brew "//;s/".*/  /' | while read -r pkg; do
     local v
     v=$(brew list --formula --versions "$pkg" 2>/dev/null | awk '{print $2}') || true
     printf "  %-30s %s\n" "$pkg" "${v:-${RED}not installed${RESET}}"
   done
 
   printf "\n${BOLD}Casks:${RESET}\n"
-  grep '^cask ' "$BREWFILE" | sed 's/cask "//;s/".*//' | while read -r pkg; do
+  awk '/^cask /' <<< "$selection" | sed 's/cask "//;s/".*//' | while read -r pkg; do
     local v
     v=$(brew list --cask --versions "$pkg" 2>/dev/null | awk '{print $2}') || true
     printf "  %-30s %s\n" "$pkg" "${v:-${RED}not installed${RESET}}"
   done
 
   printf "\n${BOLD}VS Code Extensions:${RESET}\n"
-  grep '^vscode ' "$BREWFILE" | sed 's/vscode "//;s/".*//' | while read -r ext; do
+  awk '/^vscode /' <<< "$selection" | sed 's/vscode "//;s/".*//' | while read -r ext; do
     if code --list-extensions 2>/dev/null | grep -qi "^${ext}$"; then
       printf "  %-45s ${GREEN}installed${RESET}\n" "$ext"
     else
@@ -319,7 +327,7 @@ launch_tui() {
 
 # ── Main ────────────────────────────────────────────────────────────────────
 case "${1:-menu}" in
-  update|cleanup|add|remove|lock|menu|profile|dev|list|disk|uninstall|status|push)
+  apps|remember|update|cleanup|add|remove|lock|menu|profile|dev|list|disk|uninstall|status|push)
     if [[ -n "$DOTFILES_EXTERNAL_SSD" ]]; then verify_volume || exit 1; fi ;;
 esac
 [[ $# -eq 0 ]] && launch_tui
@@ -327,6 +335,7 @@ esac
 case "$1" in
   add)        shift; cmd_add "$@" ;;
   remove)     shift; cmd_remove "$@" ;;
+  manifest|remember|apps) packages "$@" ;;
   list)       cmd_list ;;
   status)     cmd_status ;;
   storage)    [[ $# == 2 && "$2" == verify ]] || usage
