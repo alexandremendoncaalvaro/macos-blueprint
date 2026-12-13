@@ -49,6 +49,8 @@ ${BOLD}Package management:${RESET}
   mac remove <name>                            Uninstall and untrack
   mac list                                     Show tracked packages
   mac update                                   Upgrade all + refresh inventory
+  mac update kit                               Fast-forward the kit only
+  mac update all                               Update kit, sync, upgrade and check
   mac update codex                             Upgrade only Codex CLI via mise
 
 ${BOLD}System:${RESET}
@@ -251,6 +253,9 @@ cmd_status() {
 # ── Update ──────────────────────────────────────────────────────────────────
 cmd_update() {
   cd "$DOTFILES"
+  if [[ $# -eq 1 && ( "$1" == kit || "$1" == all ) ]]; then
+    exec /bin/bash "$DOTFILES/scripts/update-kit.sh" "$1"
+  fi
   if [[ $# -eq 1 && "$1" == codex ]]; then
     mise upgrade --no-prune npm:@openai/codex
     mise exec -- codex --version
@@ -259,6 +264,7 @@ cmd_update() {
   [[ $# -eq 0 ]] || usage
   printf "${BOLD}Updating packages...${RESET}\n\n"
 
+  require_install_space
   brew update
   brew upgrade
 

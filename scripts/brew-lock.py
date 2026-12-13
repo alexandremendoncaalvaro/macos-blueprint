@@ -26,7 +26,8 @@ def main():
         "casks": get_versions(["brew", "list", "--cask", "--versions"]),
     }
 
-    dotfiles = Path(__file__).resolve().parent.parent
+    dotfiles = Path.home() / ".local/share/dotfiles"
+    dotfiles.mkdir(parents=True, exist_ok=True)
     lockfile = dotfiles / "Brewfile.lock.json"
     if lockfile.exists():
         previous = json.loads(lockfile.read_text())

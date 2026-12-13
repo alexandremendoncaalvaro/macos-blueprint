@@ -110,6 +110,7 @@ step_homebrew() {
   if ! command -v brew &>/dev/null; then
     if $CHECK_ONLY; then record_error "Homebrew not installed"; return; fi
 
+    require_install_space
     info "Installing Homebrew..."
     NONINTERACTIVE=1 /bin/bash -c \
       "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
@@ -146,6 +147,13 @@ step_brewbundle() {
     return
   fi
 
+  local developer
+  developer=$(xcode-select -p 2>/dev/null || true)
+  if [[ -z "$developer" || ! -x "$developer/usr/bin/xcodebuild" ]]; then
+    export HOMEBREW_BUNDLE_BREW_SKIP="${HOMEBREW_BUNDLE_BREW_SKIP:+$HOMEBREW_BUNDLE_BREW_SKIP }swiftlint"
+    info "SwiftLint skipped until full Xcode is selected."
+  fi
+
   if brew bundle check --file="$brewfile" --no-upgrade &>/dev/null; then
     ok "All packages satisfied"
     return
@@ -165,6 +173,7 @@ step_brewbundle() {
     return
   fi
 
+  require_install_space
   if ! brew bundle install --file="$brewfile" --no-upgrade; then
     record_error "brew bundle install failed"
     return
@@ -639,6 +648,7 @@ step_mise() {
   if ! command -v mise &>/dev/null; then
     if $CHECK_ONLY; then record_error "mise not installed"; return; fi
     info "Installing mise via Homebrew..."
+    require_install_space
     brew install mise
     record_applied "mise installed"
   else
@@ -654,11 +664,6 @@ step_mise() {
     info "Expected $shims on PATH"
   fi
 
-  if ! mise doctor >/dev/null 2>&1; then
-    record_error "mise doctor failed. Run mise doctor for details."
-  else
-    ok "mise doctor completed without errors"
-  fi
   local missing
   if ! missing=$(mise ls --missing); then
     record_error "mise ls --missing failed"
@@ -666,15 +671,19 @@ step_mise() {
   fi
   if [[ -z "$missing" ]]; then
     ok "All configured tools installed"
-    return
-  fi
-  if $CHECK_ONLY; then
+  elif $CHECK_ONLY; then
     record_warning "Missing tools: $missing"
-    return
+  else
+    require_install_space
+    info "Running mise install..."
+    mise install
+    record_applied "mise install"
   fi
-  info "Running mise install..."
-  mise install
-  record_applied "mise install"
+  if ! mise doctor >/dev/null 2>&1; then
+    record_error "mise doctor failed. Run mise doctor for details."
+  else
+    ok "mise doctor completed without errors"
+  fi
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
