@@ -4,6 +4,8 @@ setup() {
   export HOME="$BATS_TEST_TMPDIR/user space" disk="$BATS_TEST_TMPDIR/SSD test"
   mkdir -p "$HOME" "$disk" "$HOME/bin"
   export PATH="$HOME/bin:$PATH"
+  unset HOMEBREW_BUNDLE_BREW_SKIP
+  export DOTFILES_MIN_FREE_GIB=1
   export TRACE="$HOME/trace"
   touch "$TRACE"
   mkdir -p "$HOME/dotfiles/scripts"
@@ -105,11 +107,11 @@ prepare_check() {
   run "$mac" update
   [ "$status" -eq 0 ]
   ! grep -E '^git |brew cleanup' "$TRACE"
-  cp "$HOME/dotfiles/Brewfile.lock.json" "$HOME/first"
+  cp "$HOME/.local/share/dotfiles/Brewfile.lock.json" "$HOME/first"
   sleep 1
   run "$mac" lock
   [ "$status" -eq 0 ]
-  cmp "$HOME/first" "$HOME/dotfiles/Brewfile.lock.json"
+  cmp "$HOME/first" "$HOME/.local/share/dotfiles/Brewfile.lock.json"
 }
 @test "plan requests Brew packages without upgrades" {
   prepare_check
@@ -212,4 +214,76 @@ prepare_check() {
   run "$HOME/dotfiles/bootstrap.sh" --check
   [ "$status" -eq 2 ]
   ! grep -E '^(bash|df) ' "$TRACE"
+}
+@test "CLT-only checks skip swiftlint and keep existing Bundle exclusions" {
+  prepare_check
+  export HOMEBREW_BUNDLE_BREW_SKIP=existing
+  stub brew 'case "$1" in --prefix) echo /opt/homebrew;; bundle) echo "skip=$HOMEBREW_BUNDLE_BREW_SKIP" >> "$TRACE";; esac'
+  run "$mac" check
+  grep -Fx 'skip=existing swiftlint' "$TRACE"
+}
+@test "full active Xcode keeps swiftlint enabled" {
+  prepare_check
+  mkdir -p "$HOME/Xcode.app/Contents/Developer/usr/bin"
+  touch "$HOME/Xcode.app/Contents/Developer/usr/bin/xcodebuild"
+  chmod +x "$HOME/Xcode.app/Contents/Developer/usr/bin/xcodebuild"
+  stub xcode-select 'echo "$HOME/Xcode.app/Contents/Developer"'
+  stub brew 'case "$1" in --prefix) echo /opt/homebrew;; bundle) echo "skip=$HOMEBREW_BUNDLE_BREW_SKIP" >> "$TRACE";; esac'
+  run "$mac" check
+  grep -Fx 'skip=' "$TRACE"
+}
+@test "insufficient free space stops before mutating operations" {
+  prepare_check
+  stub df 'printf "Filesystem blocks used available\\ndisk 100 99 1\\n"'
+  run "$mac" update
+  [ "$status" -ne 0 ]
+  ! grep -E 'brew (update|upgrade)|mise upgrade' "$TRACE"
+}
+@test "inventory never changes the shared checkout" {
+  prepare_check
+  printf '{}' > "$HOME/dotfiles/Brewfile.lock.json"
+  run "$mac" lock
+  [ "$status" -eq 0 ]
+  [ "$(cat "$HOME/dotfiles/Brewfile.lock.json")" = '{}' ]
+  [ -f "$HOME/.local/share/dotfiles/Brewfile.lock.json" ]
+}
+
+prepare_rollout() {
+  unset GIT_DIR GIT_WORK_TREE
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$HOME/git-test"
+  export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.org
+  export GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.org
+  cd "$HOME/dotfiles"
+  cp "$root/scripts/update-kit.sh" scripts/
+  git init -q -b main
+  git add scripts
+  git commit -qm base
+  git clone -q . "$HOME/upstream"
+  git remote add origin https://github.com/alexandremendoncaalvaro/macos-blueprint.git
+  git config url."$HOME/upstream".insteadOf https://github.com/alexandremendoncaalvaro/macos-blueprint.git
+  printf '#!/bin/bash\necho "$*" >> "$TRACE"\n' > "$HOME/upstream/scripts/dotfiles.sh"
+  git -C "$HOME/upstream" commit -qam new
+}
+@test "update all reloads the new CLI and kit updates repeat on internal storage" {
+  prepare_rollout
+  : > "$HOME/.dotfiles.local"
+  run "$mac" update all
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TRACE")" = $'sync\nupdate\ncheck --strict' ]
+  run /bin/bash scripts/update-kit.sh kit
+  [ "$status" -eq 0 ]
+  [ "$(git rev-parse HEAD)" = "$(git -C "$HOME/upstream" rev-parse HEAD)" ]
+}
+@test "kit preserves untracked files and divergent history" {
+  prepare_rollout
+  echo local > local.txt
+  run "$mac" update kit
+  [ "$status" -ne 0 ]
+  git add local.txt
+  git commit -qm local
+  before=$(git rev-parse HEAD)
+  run "$mac" update kit
+  [ "$status" -ne 0 ]
+  [ "$(git rev-parse HEAD)" = "$before" ]
+  [ "$(cat local.txt)" = local ]
 }

@@ -88,6 +88,8 @@ All commands also work non-interactively for scripting and quick one-offs:
 mac add <name> [--cask|--formula|--vscode]   # install and track
 mac remove <name>                            # uninstall and untrack
 mac list                                     # show tracked packages
+mac update all                               # update kit, sync, upgrade packages and check
+mac update kit                               # fast-forward the kit only
 mac update                                   # upgrade packages and refresh inventory
 
 # System
@@ -358,7 +360,7 @@ A per-user launchd agent runs `bootstrap.sh --check --json` every Monday at 10:0
 dotfiles/
 ├── bootstrap.sh                 # check+apply provisioner (12 steps)
 ├── Brewfile                     # packages, casks, VS Code extensions
-├── Brewfile.lock.json           # exact installed versions (auto-generated)
+├── Brewfile.lock.json           # historical inventory snapshot
 ├── .zshenv                      # PATH dedup + mise shims + SSD env vars
 ├── .gitconfig                   # shared git defaults + includes ~/.gitconfig.local
 ├── .gitignore_global            # global ignore: .DS_Store, secrets, build artifacts
@@ -466,9 +468,31 @@ git add Brewfile && git commit -m "feat(brew): add <package>"
 
 ## Maintenance
 
+### Existing Macs
+
+For the first upgrade from a release without `mac update all`, run this in Terminal on each Mac with the original clone in `~/dotfiles`.
+
+```bash
+cd ~/dotfiles && git status --short --branch &&
+  test "$(git branch --show-current)" = main &&
+  test -z "$(git status --porcelain)" &&
+  git pull --ff-only --no-autostash origin main &&
+  ./scripts/dotfiles.sh update all
+```
+
+After this, open a new Terminal and use **`mac update all`**. It fetches the kit from the official origin, applies the bootstrap, upgrades Homebrew packages and mise tools, then runs `mac check --strict`. Use `mac update kit` for code only. The menu Update action still upgrades packages only.
+
+If Git shows changed files or local commits, stop and review `git status` and `git log --oneline HEAD...origin/main`. Older releases could commit inventories automatically. Keep those changes until reviewed. If a later stage fails, earlier changes stay in place. Resolve the reported issue and repeat the command.
+
+Keep each Mac's own `~/.dotfiles.local`. An internal-only Mac needs no SSD settings. For an existing external setup, verify its mount and volume UUID with `diskutil info` and the storage instructions before updating. Profile recovery is separate.
+
+SwiftLint is skipped by Bundle until full Xcode is active. Run `mac sync` after selecting Xcode. Large installs and upgrades check for 25 GiB free on the startup disk and 5 GiB on a configured SSD. These are operating margins. To tune the startup margin, set `DOTFILES_MIN_FREE_GIB` to a positive integer in `~/.dotfiles.local`.
+
+### Checks and packages
+
 `mac plan` runs the same read-only checks as `mac check`. It lists detected discrepancies, including items that require manual attention. It does not simulate every command. Tools can refresh local caches. With `--json`, read the `warnings` and `errors` arrays. A completed check exits 0 unless there are errors (1), or `--strict` finds warnings only (2). If the configured volume cannot be verified, checks stop early with code 2 even without strict mode. Treat missing or malformed output as failure.
 
-`mac sync` uses Brew Bundle with `--no-upgrade`. Use `mac update` for upgrades. The legacy filename `Brewfile.lock.json` holds an inventory, not a version pin. Review and commit manifest changes explicitly. The kit never commits them automatically. Cleanup is a separate operation. It no longer deletes DerivedData directly.
+`mac sync` uses Brew Bundle with `--no-upgrade`. Use `mac update` for upgrades. Each Mac writes its inventory to `~/.local/share/dotfiles/Brewfile.lock.json`. The old snapshot in the repository does not pin versions. Review and commit manifest changes explicitly. The kit never commits them automatically. Cleanup is a separate operation. It no longer deletes DerivedData directly.
 
 `mac update codex` uses mise without changing the installer. If verification fails, resolve the reported cause before retrying. The command does not reverify a previously installed version.
 
