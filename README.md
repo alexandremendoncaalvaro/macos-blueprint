@@ -17,7 +17,7 @@ Keep a Mac development environment reproducible from versioned config in this re
 - Install TUI dependencies (Node.js via mise, `@clack/prompts`).
 - Configure shell integration (`mise`, `starship`, `fzf`).
 - Apply macOS developer defaults.
-- Offload user folders and dev tool data to external SSD (`/Volumes/MacMini`).
+- Verify external storage links and configure caches for an existing SSD.
 - Configure `sudo` Touch ID (`pam_tid`) when available.
 - Weekly drift detection with macOS notification.
 - Configure SSH agent + GitHub host block so devcontainers can forward `SSH_AUTH_SOCK`.
@@ -50,7 +50,7 @@ mac profile backup OWNER/REPO
 mac profile verify OWNER/REPO
 ```
 
-The backup includes the local dotfiles checkout and the access files listed in [recover-access.sh](scripts/recover-access.sh). Verification downloads, decrypts and restores the profile into an isolated temporary home on the Mac's FileVault-protected Data volume. Keychain items, passkeys and app data recover through their own services.
+The backup includes the local dotfiles checkout and the access files listed in [recover-access.sh](scripts/recover-access.sh). Verification downloads, decrypts and restores the profile into an isolated temporary home on the Mac's FileVault-protected Data volume. Verification uses the local restore helper and checks the archived volume settings before restoring files. The two SSD assignments must use literal double-quoted values. For a real recovery only use a trusted profile, since the restored checkout will run. Keychain items, passkeys and app data recover through their own services.
 
 On a fresh Mac, enable FileVault and mount any data disk used by your bootstrap. Clone this public repository into `~/macos-blueprint-recovery` so the restored checkout can occupy `~/dotfiles`. Run the bootstrap before setting up local shell configuration:
 
@@ -77,7 +77,7 @@ mac
 
 The TUI uses `@clack/prompts` (Node.js) and shows a quick status dashboard on launch, then a menu for all operations. Sub-menus group related actions (e.g. Packages > Add / Remove / List).
 
-Built with the existing stack — Node 22 is already managed by mise, so the only extra dependencies are `@clack/prompts` and `picocolors` (4 npm packages total).
+Built with the existing stack — Node 24 is already managed by mise, so the only extra dependencies are `@clack/prompts` and `picocolors` (4 npm packages total).
 
 ### Direct commands
 
@@ -88,12 +88,16 @@ All commands also work non-interactively for scripting and quick one-offs:
 mac add <name> [--cask|--formula|--vscode]   # install and track
 mac remove <name>                            # uninstall and untrack
 mac list                                     # show tracked packages
-mac update                                   # upgrade all + commit lockfile
+mac update                                   # upgrade packages and refresh inventory
 
 # System
 mac status                                   # quick health check
+mac plan                                     # list drift without provisioning
+mac check --strict --json                    # machine-readable diagnostics
+mac storage verify                           # verify the configured SSD and links
 mac check                                    # full diagnostic (no changes)
-mac sync                                     # apply all bootstrap fixes
+mac sync                                     # reconcile settings and missing dependencies
+mac update codex                             # upgrade Codex with the configured mise installer
 mac cleanup                                  # brew + mise + mole clean
 mac disk                                     # analyze disk usage (mole)
 mac uninstall [app]                          # remove app + leftover files (mole)
@@ -237,12 +241,12 @@ Packages are declared in `Brewfile` and enforced via `brew bundle`:
 - `google-chrome`: browser.
 - `maccy`: clipboard history manager.
 - `tailscale-app`: VPN / mesh networking.
-- `chatgpt`, `antigravity`, `blip`, `logi-options+`, `rive`, `codex-app`, `copilot-cli`, `claude-code`: machine-level apps/tools intentionally pinned in setup.
+- `chatgpt`, `antigravity`, `blip`, `logi-options+`, `rive`, `copilot-cli`, `claude-code`: machine-level apps/tools intentionally pinned in setup.
 
 **VS Code extensions**
 
 - `anthropic.claude-code`
-- `github.copilot-chat`
+- GitHub Copilot Chat (bundled with VS Code)
 - `github.vscode-github-actions`
 - `google.gemini-cli-vscode-ide-companion`
 - `ms-azuretools.vscode-containers`
@@ -277,14 +281,14 @@ All operations are idempotent and respect `--check`.
 ### 6) mise toolchains
 
 - Checks `mise` availability.
-- Checks shims path (`~/.local/share/mise/shims`) is present in `PATH`.
+- Checks the active mise shims directory is present in `PATH`.
 - Runs `mise doctor` checks.
 - Installs missing runtimes/tools declared in `.config/mise/config.toml`.
 
 ### 6b) TUI dependencies
 
 - Checks `scripts/tui/node_modules` exists.
-- Runs `npm install --production` if missing (requires Node from mise).
+- Checks the production dependency tree with `npm ls` and restores missing dependencies with `npm ci --omit=dev`.
 - Lightweight: only `@clack/prompts` + `picocolors` (4 packages total).
 
 ### 7) Shell configuration
@@ -319,26 +323,20 @@ The script enforces the following defaults:
 | System | `DSDontWriteNetworkStores` | `true` | avoid `.DS_Store` on network mounts |
 | System | `DSDontWriteUSBStores` | `true` | avoid `.DS_Store` on USB volumes |
 
-### 9) External SSD storage (MacMini)
+### 9) External SSD storage
 
-Offloads user folders and dev tool data to an external NVMe SSD at `/Volumes/MacMini`.
+To keep local files safe during reinstall, bootstrap never migrates, merges, removes or replaces personal folders. Arrange links separately after verifying both copies and your backup. Leave the SSD settings unset for an internal-only setup.
 
-**Skipped entirely when the volume is not mounted** — safe to run on machines without the SSD.
+For an existing disk, inspect `diskutil info /Volumes/MacMini` and confirm its identity before setting both entries in the machine-local `~/.dotfiles.local`. Replace the example values with the actual mount point and volume UUID.
 
-| What | Internal path | External target |
-|------|---------------|-----------------|
-| Dev, Documents, Downloads, Desktop, Pictures, Movies, Music | `~/` | `/Volumes/MacMini/Home/` |
-| Homebrew cache | `~/Library/Caches/Homebrew` | `/Volumes/MacMini/Homebrew/Cache` |
-| Playwright browsers | `~/.cache/ms-playwright` | `/Volumes/MacMini/playwright` |
-| mise installs | `~/.local/share/mise` | `/Volumes/MacMini/mise` |
-| Rust toolchains | `~/.rustup` | `/Volumes/MacMini/rustup` |
-| Cargo | `~/.cargo` | `/Volumes/MacMini/cargo` |
-| npm cache | `~/.npm` | `/Volumes/MacMini/npm-cache` |
-| pnpm store | (default) | `/Volumes/MacMini/pnpm-store` |
-| Xcode DerivedData | `~/Library/Developer/Xcode/DerivedData` | `/Volumes/MacMini/DerivedData` |
+```sh
+DOTFILES_EXTERNAL_SSD="/Volumes/MacMini"
+DOTFILES_EXTERNAL_SSD_UUID="<verified volume UUID>"
+```
 
-Environment variables are set in `.zshenv` so they apply in all shell contexts.
-Home folder migration is fully automatic: bootstrap syncs local contents to the SSD via `rsync`, removes the local directory with `sudo`, and creates the symlink. On a fresh install where the SSD already has the data, the rsync is a no-op and only the symlink is created.
+Run `mac storage verify`. It checks the exact mount point and UUID, then requires Dev, Documents, Downloads, Desktop, Pictures, Movies and Music to link to corresponding folders under `$DOTFILES_EXTERNAL_SSD/Home`. It checks `~/.npm` against the disk's `npm-cache`. This checks paths, not file content. A mismatch leaves both trees untouched. Provisioning refuses an unverified volume. Missing home links produce warnings and skip pnpm and Xcode settings.
+
+Zsh checks the configured mount and UUID before adding SSD tools. If validation is unavailable, Zsh uses a separate offline mise directory. Open a fresh login shell after reconnecting the disk. Run verification after reconnecting or restoring a profile.
 
 ### 10) sudo authentication
 
@@ -352,7 +350,7 @@ Status is always reported in `--check` mode for PAM module presence and `sudo_lo
 
 ### 11) Drift check
 
-A launchd agent runs `bootstrap.sh --check` every Monday at 10:00 and sends a macOS notification if drift is detected.
+A per-user launchd agent runs `bootstrap.sh --check --json` every Monday at 10:00 and sends a macOS notification if drift is detected.
 
 ## Structure
 
@@ -385,7 +383,7 @@ dotfiles/
 │           ├── packages.js      # add / remove / list sub-menu
 │           ├── dev.js           # mac dev menu (create/init/validate/...)
 │           ├── cleanup.js       # cleanup with mole integration
-│           └── update.js        # upgrade all + lockfile + commit
+│           └── update.js        # upgrade through the CLI
 ├── templates/
 │   └── devcontainers/           # layered devcontainer templates
 │       ├── _base/               # name placeholder, mounts, post-create runner
@@ -413,7 +411,7 @@ Managed by [mise](https://mise.jdx.dev/). Declared in `.config/mise/config.toml`
 
 | Tool | Version |
 |------|---------|
-| Node | 22 |
+| Node | 24 |
 | Python | 3.13 |
 | Go | latest |
 | Rust | latest |
@@ -422,7 +420,7 @@ Managed by [mise](https://mise.jdx.dev/). Declared in `.config/mise/config.toml`
 | Java | temurin-21 |
 | Maven | 3.9 |
 | pnpm | latest |
-| GitHub CLI | latest |
+| GitHub CLI | Homebrew (gh) |
 | Gemini CLI | latest (npm) |
 | Codex CLI | latest (npm) |
 
@@ -468,6 +466,12 @@ git add Brewfile && git commit -m "feat(brew): add <package>"
 
 ## Maintenance
 
+`mac plan` runs the same read-only checks as `mac check`. It lists detected discrepancies, including items that require manual attention. It does not simulate every command. Tools can refresh local caches. With `--json`, read the `warnings` and `errors` arrays. A completed check exits 0 unless there are errors (1), or `--strict` finds warnings only (2). If the configured volume cannot be verified, checks stop early with code 2 even without strict mode. Treat missing or malformed output as failure.
+
+`mac sync` uses Brew Bundle with `--no-upgrade`. Use `mac update` for upgrades. The legacy filename `Brewfile.lock.json` holds an inventory, not a version pin. Review and commit manifest changes explicitly. The kit never commits them automatically. Cleanup is a separate operation. It no longer deletes DerivedData directly.
+
+`mac update codex` uses mise without changing the installer. If verification fails, resolve the reported cause before retrying. The command does not reverify a previously installed version.
+
 ```bash
 # interactive — opens TUI with status dashboard
 mac
@@ -475,7 +479,7 @@ mac
 # check state anytime
 mac check
 
-# upgrade everything (brew + mise + lockfile + auto-commit)
+# upgrade packages and refresh the local inventory
 mac update
 
 # free disk space (brew + mise + mole)
