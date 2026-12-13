@@ -167,14 +167,21 @@ prepare_check() {
   [ "$status" -ne 0 ]
   grep -F 'brew "git"' "$HOME/dotfiles/Brewfile"
 }
-@test "successful removal edits only the exact tracked name" {
+@test "successful removal survives a new checkout without editing shared packages" {
   prepare_check
   printf 'brew "git-annex"\n' >> "$HOME/dotfiles/Brewfile"
   run "$mac" remove git
   [ "$status" -eq 0 ]
   grep -Fx 'brew uninstall git' "$TRACE"
-  grep -Fx 'brew "git-annex"' "$HOME/dotfiles/Brewfile"
-  ! grep -F 'brew "git"' "$HOME/dotfiles/Brewfile"
+  grep -F 'brew "git"' "$HOME/dotfiles/Brewfile"
+  run "$mac" manifest
+  [ "$status" -eq 0 ]
+  grep -Fx 'brew "git-annex"' <<< "$output"
+  ! grep -F 'brew "git"' <<< "$output"
+  run "$mac" add git
+  [ "$status" -eq 0 ]
+  run "$mac" manifest
+  grep -F 'brew "git"' <<< "$output"
 }
 
 @test "profile recovery rejects a mismatched configured volume before prerequisites" {
@@ -286,4 +293,124 @@ prepare_rollout() {
   [ "$status" -ne 0 ]
   [ "$(git rev-parse HEAD)" = "$before" ]
   [ "$(cat local.txt)" = local ]
+}
+
+@test "remember keeps installed casks and core tools without adopting other Macs' apps" {
+  prepare_check
+  stub brew 'case "$*" in "list --cask -1") printf "webtorrent\nprivate-app\n";; "list --formula --installed-on-request -1") echo ffmpeg;; bundle*) cat > "$HOME/selected";; esac'
+  run "$mac" remember
+  [ "$status" -eq 0 ]
+  echo 'cask "future-app"' >> "$HOME/dotfiles/Brewfile"
+  run "$mac" check
+  grep -Fx 'brew "gh"' "$HOME/selected"
+  grep -Fx 'brew "ffmpeg"' "$HOME/selected"
+  grep -Fx 'cask "private-app"' "$HOME/selected"
+  grep -Fx 'cask "webtorrent"' "$HOME/selected"
+  if grep -E 'future-app|blender|^vscode ' "$HOME/selected"; then return 1; fi
+  stub brew 'exit 13'
+  run "$mac" remember
+  [ "$status" -ne 0 ]
+  run "$mac" manifest
+  grep -Fx 'cask "private-app"' <<< "$output"
+}
+
+private_repo() {
+  mkdir -p "$HOME/remote"
+  cat > "$HOME/bin/gh" <<'PY'
+#!/usr/bin/python3
+import os, sys, json, pathlib, hashlib
+home = pathlib.Path.home()
+path = sys.argv[2]
+with (home / "trace").open("a") as log:
+    print(*sys.argv[1:], file=log)
+if path == "user":
+    print("owner")
+elif path == "repos/owner/mac-recovery":
+    print(os.getenv("VISIBILITY", "private"))
+elif path.startswith("repos/owner/mac-recovery/contents/apps/"):
+    file = home / "remote" / path.split("/")[-1]
+    if "PUT" in sys.argv:
+        data = json.load(sys.stdin)
+        old = json.loads(file.read_text()) if file.exists() else {}
+        assert old.get("sha") == data.get("sha")
+        obj = dict(content=data["content"], sha=hashlib.sha1(data["content"].encode()).hexdigest())
+        file.write_text(json.dumps(obj))
+        print(json.dumps(dict(content=obj)))
+    elif file.exists():
+        print(file.read_text())
+    else:
+        print('{"status":"404"}')
+        sys.exit(1)
+else:
+    sys.exit(44)
+PY
+  chmod +x "$HOME/bin/gh"
+}
+@test "public repositories cannot receive machine apps" {
+  prepare_check
+  private_repo
+  export VISIBILITY=public
+  run "$mac" remember m5
+  [ "$status" -ne 0 ]
+  grep -F "must be private" <<< "$output"
+  ! grep 'PUT' "$TRACE"
+}
+@test "private defaults travel, machine apps stay separate and a name cannot be claimed twice" {
+  prepare_check
+  private_repo
+  "$mac" remember m5
+  "$mac" add private-app --cask
+  "$mac" add common-app --cask --global
+  mv "$HOME/.config/macos-blueprint" "$HOME/first"
+  run "$mac" remember m5
+  [ "$status" -ne 0 ]
+  "$mac" remember
+  "$mac" remember m1
+  run "$mac" manifest
+  grep -Fx 'cask "common-app"' <<< "$output"
+  if grep -F 'private-app' <<< "$output"; then return 1; fi
+  "$mac" remove common-app
+  "$mac" apps refresh
+  run "$mac" manifest
+  if grep -F 'common-app' <<< "$output"; then return 1; fi
+  mv "$HOME/.config/macos-blueprint" "$HOME/second"
+  "$mac" apps restore m5
+  run "$mac" manifest
+  grep -Fx 'cask "private-app"' <<< "$output"
+  grep -Fx 'cask "common-app"' <<< "$output"
+  cmp "$HOME/dotfiles/Brewfile" "$root/Brewfile"
+}
+@test "promote an existing cask without reinstalling, unshare without uninstalling" {
+  prepare_check
+  private_repo
+  stub brew 'if [[ "$*" == "list --cask -1" ]]; then echo blender; fi'
+  "$mac" remember studio
+  "$mac" apps share blender
+  run "$mac" apps
+  grep -Fx 'shared: cask blender' <<< "$output"
+  "$mac" apps unshare blender
+  run "$mac" manifest
+  grep -Fx 'cask "blender"' <<< "$output"
+  ! grep -E 'brew (install|uninstall)' "$TRACE"
+}
+@test "a changed private file cannot be overwritten by a stale Mac" {
+  prepare_check
+  private_repo
+  "$mac" remember mini
+  sed -i '' 's/"sha": "[a-f0-9]*"/"sha": "changed"/' "$HOME/remote/mini.json"
+  run "$mac" add example --cask
+  [ "$status" -ne 0 ]
+  grep -F 'Remote changes' <<< "$output"
+  grep changed "$HOME/remote/mini.json"
+  run "$mac" manifest
+  grep -Fx 'cask "example"' <<< "$output"
+}
+
+@test "malformed choices cannot be evaluated as Brewfile code or fall back to all apps" {
+  prepare_check
+  mkdir -p "$HOME/.config/macos-blueprint"
+  echo '{"personal":true,"include":["cask bad\""],"exclude":[],"shared":[]}' > "$HOME/.config/macos-blueprint/packages.json"
+  run "$mac" check --json
+  [ "$status" -ne 0 ]
+  ! grep 'brew bundle' "$TRACE"
 }

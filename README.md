@@ -85,8 +85,11 @@ All commands also work non-interactively for scripting and quick one-offs:
 
 ```bash
 # Package management
-mac add <name> [--cask|--formula|--vscode]   # install and track
-mac remove <name>                            # uninstall and untrack
+mac remember [machine]                       # capture Homebrew choices for this Mac
+mac apps                                     # show layers and machine name
+mac add <name> [--cask|--formula|--vscode]   # install on this Mac
+mac add <name> --global                      # install and share with linked Macs
+mac remove <name>                            # uninstall and exclude on this Mac
 mac list                                     # show tracked packages
 mac update all                               # update kit, sync, upgrade packages and check
 mac update kit                               # fast-forward the kit only
@@ -216,7 +219,7 @@ This section documents what each bootstrap area configures and why it exists.
 
 ### 3) Brew Bundle (`Brewfile`)
 
-Packages are declared in `Brewfile` and enforced via `brew bundle`:
+Packages default to `Brewfile` until you opt into [per-Mac choices](#per-mac-choices). The effective manifest is passed to `brew bundle` via standard input.
 
 **CLI tools**
 
@@ -433,6 +436,37 @@ Python environments and dependencies are handled by [uv](https://docs.astral.sh/
 
 ## Customization
 
+### Per-Mac choices
+
+On an existing Mac, update only the kit before capturing the apps you want to keep. Uninstall unwanted Homebrew casks with `mac remove NAME` or `brew uninstall --cask NAME`. Moving an app to Trash may leave its Homebrew record intact.
+
+```bash
+mac update kit
+mac remember macbook-m5
+mac apps
+```
+
+Use a different short label for each Mac. The named command requires GitHub CLI access to your own private `mac-recovery` repository. It saves package names and exclusions to `apps/<machine>.json`. Sharing writes `apps/global.json`. These lists are readable to private repository collaborators. They are separate from encrypted recovery releases. Nothing is uploaded by a first `mac remember` without a name. Once linked, future captures and package changes also update that Mac's private file.
+
+- **Common** — Git, GitHub CLI, age, mise, fzf and Starship plus the private shared list.
+- **Personal** — Homebrew casks, explicitly requested formulae and managed VS Code extensions when the editor is selected. Local exclusions take precedence over both lists. The shared mise configuration still controls runtimes.
+- **Before opting in** — the full original Brewfile remains the default. Local add and remove decisions already take precedence. They never edit the public checkout.
+
+```bash
+mac add blender                 # only here
+mac apps share blender          # share an existing personal choice
+mac add firefox --cask --global # install here and share
+mac remove firefox              # exclude here even if shared
+mac add firefox                 # undo this Mac's exclusion
+mac apps unshare blender        # keep here, stop requiring it elsewhere
+mac manifest                    # inspect the resolved Brewfile
+mac sync                        # refresh shared choices and install missing items
+```
+
+Sharing takes effect on each linked Mac during its next sync or `mac update all`. Unsharing never uninstalls apps elsewhere. If you change Homebrew directly, run `mac remember` before syncing. Use `mac add` to reverse explicit exclusions. Apps outside Homebrew are not captured. Use `mac add ID --vscode` or `mac remove ID` for individual managed editor extensions.
+
+Local policy lives in `~/.config/macos-blueprint/packages.json`, included in the next encrypted profile backup. Checks use cached choices and never contact GitHub for app lists. A linked sync stops if it cannot verify the private repository. Run `mac apps push` after a failed upload. A remote revision conflict requires review. On an unconfigured replacement Mac use `mac apps restore macbook-m5` followed by `mac sync` to reuse a saved profile. The generic `mac push` still pushes the public kit only.
+
 **Add a package (recommended: use `mac` CLI):**
 ```bash
 mac add ripgrep              # auto-detects type
@@ -440,7 +474,7 @@ mac add visual-studio-code   # auto-detects as cask
 mac add github.copilot --vscode  # explicit type
 ```
 
-**Add a package (manual):**
+**Change the public default for unconfigured machines (maintainers only):**
 ```bash
 # 1. install it
 brew install <package>
