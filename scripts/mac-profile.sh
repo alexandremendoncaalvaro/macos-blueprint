@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 umask 077
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script_dir="$(cd "$(/usr/bin/dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/recover-access.sh
 source "$script_dir/recover-access.sh"
 
@@ -52,24 +52,45 @@ fi
 gh release download --repo "$repo" --pattern mac-profile.tar.gz.age --dir "$stage"
 age --decrypt "$archive" | /usr/bin/tar -xzf - -C "$snapshot"
 
-restore_profile() (
-  # The encrypted checkout carries its own restore rules, including paths
-  # allowed by older versions that are outside the current defaults.
-  local saved_helper="$snapshot/dotfiles/scripts/recover-access.sh"
-  require_real_parents "$snapshot" dotfiles/scripts
-  if [[ -f "$saved_helper" && ! -L "$saved_helper" ]]; then
-    # shellcheck disable=SC1090
-    source "$saved_helper"
+# Only use the local restore implementation. Do not source archived code
+# while checking a profile or before validating its disk binding.
+# shellcheck source=scripts/storage.sh
+source "$script_dir/storage.sh"
+if [[ -L "$snapshot/.dotfiles.local" ]]; then die "Unexpected profile config link"; fi
+if [[ -f "$snapshot/.dotfiles.local" ]]; then
+  binding=$(/usr/bin/python3 - "$snapshot/.dotfiles.local" <<'PYTHON'
+import re, sys
+values = {}
+for raw in open(sys.argv[1]):
+    line = raw.strip()
+    if line.startswith("#") or "DOTFILES_EXTERNAL_SSD" not in line:
+        continue
+    match = re.fullmatch(r'(DOTFILES_EXTERNAL_SSD(?:_UUID)?)="([^"$\\`]+)"', line)
+    if match:
+        key, value = match.groups()
+        if key in values:
+            sys.exit("Duplicate storage setting")
+        values[key] = value
+    elif re.search(r'DOTFILES_EXTERNAL_SSD(?:_UUID)?\s*=', line):
+        sys.exit("Use literal double-quoted SSD settings")
+if values:
+    print(values["DOTFILES_EXTERNAL_SSD"])
+    print(values["DOTFILES_EXTERNAL_SSD_UUID"])
+PYTHON
+  )
+  if [[ -n "$binding" ]]; then
+    DOTFILES_EXTERNAL_SSD="${binding%$'\n'*}"
+    DOTFILES_EXTERNAL_SSD_UUID="${binding##*$'\n'}"
+    verify_volume || exit 1
   fi
-  restore_access_snapshot "$snapshot"
-)
+fi
 
 if [[ "$action" == verify ]]; then
   mkdir "$stage/test-home"
-  HOME="$stage/test-home" restore_profile
+  HOME="$stage/test-home" restore_access_snapshot "$snapshot"
   printf '%s\n' "Encrypted profile downloaded, decrypted and restored in an isolated home."
 else
-  restore_profile
+  restore_access_snapshot "$snapshot"
   if [[ "${GH_CONFIG_DIR:-}" == "$stage/gh" ]]; then unset GH_CONFIG_DIR; fi
   /bin/bash "$HOME/dotfiles/bootstrap.sh"
 fi

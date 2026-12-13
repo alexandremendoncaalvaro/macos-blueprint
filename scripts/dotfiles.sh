@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
 # mac — single entry point for managing macOS system state
 #
@@ -10,31 +10,28 @@
 #   mac check                  Full bootstrap --check
 #   mac sync                   Full bootstrap apply
 #   mac lock                   Regenerate Brewfile.lock.json
-#   mac update                 Update all packages and commit lockfile
+#   mac update                 Update all packages and refresh inventory
 #   mac cleanup                Remove old caches and unused packages
 #   mac push                   Push dotfiles to remote
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-DOTFILES="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DOTFILES="$(cd "$(/usr/bin/dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BREWFILE="$DOTFILES/Brewfile"
 LOCKSCRIPT="$DOTFILES/scripts/brew-lock.py"
 
 # Machine-local config (per-machine settings, not versioned)
-# Source defensively — a syntactically broken ~/.dotfiles.local must not
-# abort `mac` before any subcommand runs. `set -e` fires DURING source
-# execution, so trailing `|| true` is not enough; toggle -e around the
-# source call to keep the rest of the script alive.
 DOTFILES_EXTERNAL_SSD=""
+DOTFILES_EXTERNAL_SSD_UUID=""
+# shellcheck source=scripts/storage.sh
+source "$DOTFILES/scripts/storage.sh"
 if [[ -f "$HOME/.dotfiles.local" ]]; then
-  set +e
+  /bin/bash -n "$HOME/.dotfiles.local"
+  # A final optional export guarded by [ -d ... ] can return 1 offline.
   # shellcheck disable=SC1091
-  source "$HOME/.dotfiles.local" 2>/dev/null
-  src_status=$?
-  set -e
-  if (( src_status != 0 )); then
-    printf "  \033[1;33m!\033[0m  ~/.dotfiles.local failed to source (exit %d) — ignoring its values for this run\n" "$src_status" >&2
-  fi
+  source "$HOME/.dotfiles.local" || {
+    [[ $? == 1 && -n "$DOTFILES_EXTERNAL_SSD" && ! -d "$DOTFILES_EXTERNAL_SSD" ]] || exit 1
+  }
 fi
 
 RED='\033[1;31m'; GREEN='\033[1;32m'; YELLOW='\033[1;33m'
@@ -51,12 +48,15 @@ ${BOLD}Package management:${RESET}
   mac add <name> [--cask|--formula|--vscode]   Install and track
   mac remove <name>                            Uninstall and untrack
   mac list                                     Show tracked packages
-  mac update                                   Upgrade all + commit lockfile
+  mac update                                   Upgrade all + refresh inventory
+  mac update codex                             Upgrade only Codex CLI via mise
 
 ${BOLD}System:${RESET}
   mac status                                   Quick health check
-  mac check                                    Full diagnostic (no changes)
-  mac sync                                     Apply all fixes
+  mac storage verify                           Verify mounted volume and links
+  mac check [--strict] [--json]                Full diagnostic
+  mac plan [--json]                            Read-only drift report
+  mac sync                                     Reconcile settings and missing packages
   mac sync --profile OWNER/REPO                 Restore the cloud profile, then apply
   mac profile backup OWNER/REPO                 Encrypt and upload the current profile
   mac profile verify OWNER/REPO                 Test restoration in an isolated home
@@ -83,35 +83,19 @@ EOF
 }
 
 update_lock() {
-  if [[ -x "$LOCKSCRIPT" ]] && command -v python3 &>/dev/null; then
-    python3 "$LOCKSCRIPT"
-  fi
-}
-
-auto_commit() {
-  local msg="$1"
-  cd "$DOTFILES"
-  git add Brewfile Brewfile.lock.json 2>/dev/null || true
-  if ! git diff --cached --quiet 2>/dev/null; then
-    git commit -m "$msg"
-    printf "${GREEN}Committed: %s${RESET}\n" "$msg"
-  fi
+  /usr/bin/python3 "$LOCKSCRIPT"
 }
 
 # ── Detect package type from Brewfile or brew info ──────────────────────────
 detect_type() {
   local name="$1"
 
-  if grep -q "^brew \"$name\"" "$BREWFILE" 2>/dev/null; then
-    echo "formula"; return
-  fi
-  if grep -q "^cask \"$name\"" "$BREWFILE" 2>/dev/null; then
-    echo "cask"; return
-  fi
-  if grep -q "^vscode \"$name\"" "$BREWFILE" 2>/dev/null; then
-    echo "vscode"; return
-  fi
-
+  local declared
+  declared=$(awk -v pkg="\"$name\"" '$2 == pkg { print $1; exit }' "$BREWFILE")
+  case "$declared" in
+    brew) echo formula; return ;;
+    cask|vscode) echo "$declared"; return ;;
+  esac
   if brew info --cask "$name" &>/dev/null 2>&1; then
     echo "cask"; return
   fi
@@ -126,6 +110,10 @@ detect_type() {
 }
 
 # ── Add ─────────────────────────────────────────────────────────────────────
+validate_package() {
+  [[ "$1" =~ ^[[:alnum:]][[:alnum:].@_+/-]*$ ]] || { printf 'Invalid package name\n' >&2; return 1; }
+}
+
 cmd_add() {
   local name="" type=""
 
@@ -140,6 +128,7 @@ cmd_add() {
 
   [[ -z "$name" ]] && { echo "Usage: mac add <name> [--cask|--formula|--vscode]"; exit 1; }
 
+  validate_package "$name"
   [[ -z "$type" ]] && type=$(detect_type "$name")
 
   if [[ "$type" == "unknown" ]]; then
@@ -154,21 +143,20 @@ cmd_add() {
     vscode)  keyword="vscode" ;;
   esac
 
-  if grep -q "^${keyword} \"$name\"" "$BREWFILE" 2>/dev/null; then
-    printf "${YELLOW}Already in Brewfile: %s \"%s\"${RESET}\n" "$keyword" "$name"
-  else
-    echo "${keyword} \"${name}\"" >> "$BREWFILE"
-    printf "${GREEN}Added to Brewfile: %s \"%s\"${RESET}\n" "$keyword" "$name"
-  fi
-
   case "$type" in
     formula) brew install "$name" ;;
     cask)    brew install --cask "$name" ;;
     vscode)  code --install-extension "$name" ;;
   esac
 
+  if grep -Fq "${keyword} \"$name\"" "$BREWFILE" 2>/dev/null; then
+    printf "${YELLOW}Already in Brewfile: %s \"%s\"${RESET}\n" "$keyword" "$name"
+  else
+    echo "${keyword} \"${name}\"" >> "$BREWFILE"
+    printf "${GREEN}Added to Brewfile: %s \"%s\"${RESET}\n" "$keyword" "$name"
+  fi
+
   update_lock
-  auto_commit "feat(brew): add $name"
 }
 
 # ── Remove ──────────────────────────────────────────────────────────────────
@@ -176,36 +164,19 @@ cmd_remove() {
   local name="${1:-}"
   [[ -z "$name" ]] && { echo "Usage: mac remove <name>"; exit 1; }
 
-  local type
+  validate_package "$name"
+  local type keyword tmp
   type=$(detect_type "$name")
-
   case "$type" in
-    formula)
-      brew uninstall "$name" 2>/dev/null && printf "${GREEN}Uninstalled formula: %s${RESET}\n" "$name" \
-        || printf "${YELLOW}Formula '%s' not installed (removing from Brewfile anyway)${RESET}\n" "$name"
-      ;;
-    cask)
-      brew uninstall --cask "$name" 2>/dev/null && printf "${GREEN}Uninstalled cask: %s${RESET}\n" "$name" \
-        || printf "${YELLOW}Cask '%s' not installed (removing from Brewfile anyway)${RESET}\n" "$name"
-      ;;
-    vscode)
-      code --uninstall-extension "$name" 2>/dev/null && printf "${GREEN}Uninstalled extension: %s${RESET}\n" "$name" \
-        || printf "${YELLOW}Extension '%s' not installed (removing from Brewfile anyway)${RESET}\n" "$name"
-      ;;
-    *)
-      printf "${YELLOW}Type unknown for '%s' — removing from Brewfile only${RESET}\n" "$name"
-      ;;
+    formula) keyword=brew; brew uninstall "$name" ;;
+    cask) keyword=cask; brew uninstall --cask "$name" ;;
+    vscode) keyword=vscode; code --uninstall-extension "$name" ;;
+    *) printf 'Unknown package %s\n' "$name" >&2; return 1 ;;
   esac
-
-  if grep -q "\"$name\"" "$BREWFILE" 2>/dev/null; then
-    sed -i '' "/\"${name}\"/d" "$BREWFILE"
-    printf "${GREEN}Removed from Brewfile: %s${RESET}\n" "$name"
-  else
-    printf "${YELLOW}Not found in Brewfile: %s${RESET}\n" "$name"
-  fi
-
+  tmp=$(mktemp "$BREWFILE.XXXXXX")
+  awk -v key="$keyword" -v pkg="\"$name\"" '$1 != key || $2 != pkg' "$BREWFILE" > "$tmp"
+  mv "$tmp" "$BREWFILE"
   update_lock
-  auto_commit "feat(brew): remove $name"
 }
 
 # ── List ────────────────────────────────────────────────────────────────────
@@ -241,7 +212,7 @@ cmd_status() {
   # Disk
   local internal external
   internal=$(df -h / | awk 'NR==2{print $4}')
-  if [[ -n "${DOTFILES_EXTERNAL_SSD:-}" && -d "$DOTFILES_EXTERNAL_SSD" ]]; then
+  if [[ -n "$DOTFILES_EXTERNAL_SSD" ]]; then
     external=$(df -h "$DOTFILES_EXTERNAL_SSD" 2>/dev/null | awk 'NR==2{print $4}') || external="not mounted"
     printf "  ${BLUE}Disk:${RESET}     Internal %s free | External SSD %s free\n" "$internal" "$external"
   else
@@ -250,12 +221,12 @@ cmd_status() {
 
   # Brew
   local outdated
-  outdated=$(brew outdated --quiet 2>/dev/null | wc -l | tr -d ' ')
+  outdated=$(brew outdated --quiet | wc -l | tr -d ' ')
   printf "  ${BLUE}Brew:${RESET}     %s packages outdated\n" "$outdated"
 
   # mise
   local mise_missing
-  mise_missing=$(mise ls --missing 2>/dev/null | wc -l | tr -d ' ')
+  mise_missing=$(mise ls --missing | wc -l | tr -d ' ')
   printf "  ${BLUE}mise:${RESET}     %s tools missing\n" "$mise_missing"
 
   # Dotfiles repo
@@ -270,7 +241,7 @@ cmd_status() {
   local log="$HOME/.local/share/dotfiles/drift-check.log"
   if [[ -f "$log" ]]; then
     local last
-    last=$(tail -3 "$log" | head -1)
+    last=$(awk '/^Warnings:/{last=$0} END{print last}' "$log")
     printf "  ${BLUE}Drift:${RESET}    %s\n" "$last"
   fi
 
@@ -279,44 +250,42 @@ cmd_status() {
 
 # ── Update ──────────────────────────────────────────────────────────────────
 cmd_update() {
+  cd "$DOTFILES"
+  if [[ $# -eq 1 && "$1" == codex ]]; then
+    mise upgrade --no-prune npm:@openai/codex
+    mise exec -- codex --version
+    return
+  fi
+  [[ $# -eq 0 ]] || usage
   printf "${BOLD}Updating packages...${RESET}\n\n"
 
   brew update
   brew upgrade
-  brew cleanup
 
-  mise upgrade --yes 2>/dev/null || true
+  mise upgrade --yes --no-prune
 
   update_lock
-  auto_commit "chore: update packages $(date +%Y-%m-%d)"
 
   printf "\n${GREEN}Done.${RESET}\n"
 }
 
 # ── Cleanup ─────────────────────────────────────────────────────────────────
 cmd_cleanup() {
-  printf "${BOLD}Cleaning up...${RESET}\n\n"
-
-  brew cleanup --prune=all
-  mise prune -y 2>/dev/null || true
-
-  # Mole deep clean
-  if command -v mo &>/dev/null; then
-    printf "\n${BOLD}Deep clean (mole)...${RESET}\n\n"
-    mo clean
+  if [[ $# -eq 0 ]]; then
+    set -- brew mise
+    if command -v mo &>/dev/null; then set -- "$@" mo-clean; fi
   fi
-
-  # Xcode DerivedData
-  local dd="${DOTFILES_EXTERNAL_SSD:+$DOTFILES_EXTERNAL_SSD/DerivedData}"
-  if [[ -n "$dd" && -d "$dd" ]]; then
-    local dd_size
-    dd_size=$(du -sh "$dd" 2>/dev/null | cut -f1)
-    printf "  DerivedData: %s — " "$dd_size"
-    rm -rf "${dd:?}"/*
-    printf "${GREEN}cleaned${RESET}\n"
-  fi
-
-  printf "\n${GREEN}Done.${RESET}\n"
+  local task
+  for task in "$@"; do
+    case "$task" in
+      brew) brew cleanup --prune=all ;;
+      mise) mise prune -y ;;
+      mo-clean) mo clean ;;
+      mo-purge) mo purge ;;
+      mo-installer) mo installer ;;
+      *) usage ;;
+    esac
+  done
 }
 
 # ── Push ────────────────────────────────────────────────────────────────────
@@ -334,15 +303,19 @@ launch_tui() {
     exit 1
   fi
 
-  if [[ ! -d "$tui_dir/node_modules" ]]; then
+  if ! (cd "$tui_dir" && npm ls --omit=dev --all >/dev/null 2>&1); then
     printf "${BLUE}Installing TUI dependencies...${RESET}\n"
-    (cd "$tui_dir" && npm install --production --silent 2>/dev/null)
+    (cd "$tui_dir" && npm ci --omit=dev)
   fi
 
   exec node "$tui_dir/src/app.js"
 }
 
 # ── Main ────────────────────────────────────────────────────────────────────
+case "${1:-menu}" in
+  update|cleanup|add|remove|lock|menu|profile|dev|list|disk|uninstall|status|push)
+    if [[ -n "$DOTFILES_EXTERNAL_SSD" ]]; then verify_volume || exit 1; fi ;;
+esac
 [[ $# -eq 0 ]] && launch_tui
 
 case "$1" in
@@ -350,12 +323,15 @@ case "$1" in
   remove)     shift; cmd_remove "$@" ;;
   list)       cmd_list ;;
   status)     cmd_status ;;
-  check)      exec "$DOTFILES/bootstrap.sh" --check ;;
+  storage)    [[ $# == 2 && "$2" == verify ]] || usage
+              verify_storage
+              printf 'Verified SSD mount, UUID and home links.\n' ;;
+  check|plan) shift; exec "$DOTFILES/bootstrap.sh" --check "$@" ;;
   sync)       shift; exec "$DOTFILES/bootstrap.sh" "$@" ;;
   profile)    shift; exec /bin/bash "$DOTFILES/scripts/mac-profile.sh" "$@" ;;
   lock)       update_lock ;;
-  update)     cmd_update ;;
-  cleanup)    cmd_cleanup ;;
+  update)     shift; cmd_update "$@" ;;
+  cleanup)    shift; cmd_cleanup "$@" ;;
   push)       cmd_push ;;
   disk)       command -v mo &>/dev/null && exec mo analyze || printf "${RED}mole (mo) not installed${RESET}\n" ;;
   uninstall)  shift; command -v mo &>/dev/null && exec mo uninstall "$@" || printf "${RED}mole (mo) not installed${RESET}\n" ;;

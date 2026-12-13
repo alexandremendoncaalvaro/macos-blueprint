@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
 # bootstrap.sh — macOS development environment
 #
@@ -11,28 +11,47 @@
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-DOTFILES="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DOTFILES="$(cd "$(/usr/bin/dirname "${BASH_SOURCE[0]}")" && pwd)"
+diagnostic_interrupted() {
+  printf '%s\n' '{"errors":["Diagnostic interrupted"],"warnings":[]}' >&3
+}
 CHECK_ONLY=false
-[[ "${1:-}" == "--check" || "${1:-}" == "-c" ]] && CHECK_ONLY=true
+STRICT=false
+JSON=false
+if [[ "${1:-}" == --check || "${1:-}" == -c ]]; then
+  CHECK_ONLY=true
+  shift
+  for option in "$@"; do
+    case "$option" in
+      --strict) STRICT=true ;;
+      --json) JSON=true ;;
+      *) printf 'Unknown check option %s\n' "$option" >&2; exit 64 ;;
+    esac
+  done
+  set --
+  export HOMEBREW_NO_AUTO_UPDATE=1
+  if $JSON; then
+    exec 3>&1 >/dev/null
+    trap diagnostic_interrupted EXIT
+  fi
+elif [[ $# -gt 0 && "$1" != --profile ]]; then
+  printf 'Unknown bootstrap option %s\n' "$1" >&2
+  exit 64
+fi
 
 # ── Machine-local config ──────────────────────────────────────────────────────
 # ~/.dotfiles.local is not versioned — stores per-machine settings.
-LOCAL_CONFIG="$HOME/.dotfiles.local"
 DOTFILES_EXTERNAL_SSD=""
-# Source defensively: a malformed line in ~/.dotfiles.local (e.g. an
-# unquoted path containing a space) must not abort bootstrap before we
-# have a chance to fix it. `set -e` fires *during* source execution, so
-# trailing `|| true` cannot rescue us — we have to disable -e around the
-# source call and report the failure ourselves.
-if [[ -f "$LOCAL_CONFIG" ]]; then
-  set +e
-  # shellcheck disable=SC1090
-  source "$LOCAL_CONFIG" 2>/dev/null
-  src_status=$?
-  set -e
-  if (( src_status != 0 )); then
-    printf "  \033[1;33m!\033[0m  ~/.dotfiles.local failed to source (exit %d) — ignoring its values for this run\n" "$src_status" >&2
-  fi
+DOTFILES_EXTERNAL_SSD_UUID=""
+# shellcheck source=scripts/storage.sh
+source "$DOTFILES/scripts/storage.sh"
+if [[ -f "$HOME/.dotfiles.local" ]]; then
+  /bin/bash -n "$HOME/.dotfiles.local"
+  # A final optional export guarded by [ -d ... ] can return 1 offline.
+  # shellcheck disable=SC1091
+  source "$HOME/.dotfiles.local" || {
+    [[ $? == 1 && -n "$DOTFILES_EXTERNAL_SSD" && ! -d "$DOTFILES_EXTERNAL_SSD" ]] || exit 1
+  }
 fi
 
 # ── Colors ────────────────────────────────────────────────────────────────────
@@ -89,8 +108,7 @@ step_homebrew() {
   expected="$(brew_prefix)"
 
   if ! command -v brew &>/dev/null; then
-    record_error "Homebrew not installed"
-    if $CHECK_ONLY; then return; fi
+    if $CHECK_ONLY; then record_error "Homebrew not installed"; return; fi
 
     info "Installing Homebrew..."
     NONINTERACTIVE=1 /bin/bash -c \
@@ -128,7 +146,7 @@ step_brewbundle() {
     return
   fi
 
-  if brew bundle check --file="$brewfile" &>/dev/null; then
+  if brew bundle check --file="$brewfile" --no-upgrade &>/dev/null; then
     ok "All packages satisfied"
     return
   fi
@@ -136,51 +154,22 @@ step_brewbundle() {
   if $CHECK_ONLY; then
     # In check mode, show exactly what is missing.
     local missing_output
-    missing_output="$(brew bundle check --file="$brewfile" --verbose 2>&1 | grep -i "not installed\|missing" || true)"
+    missing_output="$(brew bundle check --file="$brewfile" --no-upgrade --verbose 2>&1 | grep -Ei 'not installed|needs to be (installed|upgraded)|^→' || true)"
     if [[ -n "$missing_output" ]]; then
       while IFS= read -r line; do
         [[ -n "$line" ]] && record_warning "$line"
       done <<< "$missing_output"
     else
-      record_warning "Some packages not satisfied (run brew bundle check --verbose for details)"
+      record_error "Unable to determine Brewfile drift. Run brew bundle check --verbose"
     fi
     return
   fi
 
-  info "Running brew bundle install..."
-  local bundle_output
-  # The `&& { ... } || { ... }` pattern can technically run the second block
-  # when the first succeeds but contains a failing command. Acceptable here:
-  # the success block only runs `record_applied` (printf-only, never fails)
-  # before we'd ever reach the failure block.
-  # shellcheck disable=SC2015
-  bundle_output="$(brew bundle install --file="$brewfile" 2>&1)" && {
-    echo "$bundle_output"
-    record_applied "brew bundle: all packages installed"
-  } || {
-    echo "$bundle_output"
-    # Surface targeted errors instead of a generic failure message.
-    local swiftlint_failed=false
-    echo "$bundle_output" | grep -q "Installing swiftlint has failed" && swiftlint_failed=true
-
-    if $swiftlint_failed && ! xcode-select -p 2>/dev/null | grep -q "Xcode.app"; then
-      record_warning "swiftlint requires Xcode.app (not just CLI Tools) — install from App Store, then re-run"
-    fi
-
-    # Report any other failures.
-    local other_failures
-    other_failures="$(echo "$bundle_output" | grep -E "^Error:|has failed!" | grep -v swiftlint || true)"
-    if [[ -n "$other_failures" ]]; then
-      while IFS= read -r line; do
-        [[ -n "$line" ]] && record_warning "brew bundle: $line"
-      done <<< "$other_failures"
-    fi
-
-    # If swiftlint was the only failure, don't show the generic message.
-    if ! $swiftlint_failed || [[ -n "$other_failures" ]]; then
-      record_warning "brew bundle: some packages failed (see output above)"
-    fi
-  }
+  if ! brew bundle install --file="$brewfile" --no-upgrade; then
+    record_error "brew bundle install failed"
+    return
+  fi
+  record_applied "Missing Brewfile packages installed"
 
   # Update lockfile with exact installed versions.
   local lockscript="$DOTFILES/scripts/brew-lock.py"
@@ -228,9 +217,13 @@ step_dotfiles() {
     if [[ -f "$dst" && ! -L "$dst" ]]; then
       record_warning "~/$rel is a regular file, not a symlink"
       if $CHECK_ONLY; then continue; fi
+      if [[ -e "${dst}.bak" || -L "${dst}.bak" ]]; then
+        record_error "Preserving existing backup ${dst}.bak"
+        continue
+      fi
       mv "$dst" "${dst}.bak"
       info "Backed up original to ${dst}.bak"
-      ln -sf "$src" "$dst"
+      ln -sfn "$src" "$dst"
       record_applied "~/$rel symlinked (original backed up)"
       continue
     fi
@@ -239,16 +232,19 @@ step_dotfiles() {
     if [[ -L "$dst" ]]; then
       record_warning "~/$rel → $(readlink "$dst") (wrong target)"
       if $CHECK_ONLY; then continue; fi
-      ln -sf "$src" "$dst"
+      ln -sfn "$src" "$dst"
       record_applied "~/$rel re-linked to correct source"
       continue
     fi
 
-    # Does not exist at all.
+    if [[ -e "$dst" ]]; then
+      record_error "Unexpected entry at $dst"
+      continue
+    fi
     record_warning "~/$rel not linked"
     if $CHECK_ONLY; then continue; fi
     mkdir -p "$(dirname "$dst")"
-    ln -sf "$src" "$dst"
+    ln -sfn "$src" "$dst"
     record_applied "~/$rel symlinked"
   done
 }
@@ -339,10 +335,6 @@ resolve_git_identity_seed_values() {
   else
     [[ -n "$global_name" ]] && resolved_name="$global_name"
     [[ -n "$global_email" ]] && resolved_email="$global_email"
-
-    if [[ -z "$resolved_email" ]]; then
-      resolved_email="$(git config --get user.email 2>/dev/null || true)"
-    fi
 
     if [[ -f "$backup_cfg" ]]; then
       if [[ -z "$resolved_name" ]]; then
@@ -437,7 +429,13 @@ step_git_identity() {
   info "~/.gitconfig.local has user.email? $local_has_email"
   info "repo-managed config has user.name/email? $repo_has_identity"
 
-  if $CHECK_ONLY; then return; fi
+  if $CHECK_ONLY; then
+    if [[ "$includes_local" != yes || "$local_has_name" != yes ||
+          "$local_has_email" != yes || "$repo_has_identity" != no ]]; then
+      record_warning "Git identity split incomplete. Check ~/.gitconfig.local"
+    fi
+    return
+  fi
 
   local seed_name=""
   local seed_email=""
@@ -604,7 +602,17 @@ step_ssh() {
     return
   fi
 
-  if ssh-add -l 2>/dev/null | grep -q "$(ssh-keygen -lf "$key" 2>/dev/null | awk '{print $2}')"; then
+  if $CHECK_ONLY && [[ ! -S "${SSH_AUTH_SOCK:-}" ]]; then
+    record_warning "SSH agent unavailable in this session (key status unknown)"
+    return
+  fi
+  local fingerprint
+  if ! fingerprint=$(ssh-keygen -lf "$key" 2>/dev/null | awk 'NR==1{print $2}') ||
+     [[ -z "$fingerprint" ]]; then
+    record_warning "Cannot read SSH fingerprint"
+    return
+  fi
+  if ssh-add -l 2>/dev/null | awk -v fp="$fingerprint" '$2 == fp {found=1} END{exit !found}'; then
     ok "SSH key already loaded in agent"
     return
   fi
@@ -629,8 +637,7 @@ step_mise() {
   section "mise"
 
   if ! command -v mise &>/dev/null; then
-    record_error "mise not installed"
-    if $CHECK_ONLY; then return; fi
+    if $CHECK_ONLY; then record_error "mise not installed"; return; fi
     info "Installing mise via Homebrew..."
     brew install mise
     record_applied "mise installed"
@@ -639,48 +646,31 @@ step_mise() {
   fi
 
   # Shims must be on PATH for non-interactive shells (scripts, editors, CI).
-  local shims="$HOME/.local/share/mise/shims"
-  if echo "$PATH" | tr ':' '\n' | grep -qxF "$shims"; then
+  local shims="${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims"
+  if [[ ":$PATH:" == *":$shims:"* ]]; then
     ok "Shims on PATH"
   else
     record_warning "Shims not on PATH — tools unavailable in non-interactive shells"
-    info "Fix: ensure ~/.zshenv contains: export PATH=\"\$HOME/.local/share/mise/shims:\$PATH\""
+    info "Expected $shims on PATH"
   fi
 
-  # mise doctor — surface any configuration issues.
-  local doctor
-  doctor="$(mise doctor 2>/dev/null || true)"
-  if echo "$doctor" | grep -q "No problems found"; then
-    ok "mise doctor: clean"
+  if ! mise doctor >/dev/null 2>&1; then
+    record_error "mise doctor failed. Run mise doctor for details."
   else
-    local issues
-    issues="$(echo "$doctor" | grep -E "^\s+\S+.*: (no|warn)" || true)"
-    if [[ -n "$issues" ]]; then
-      while IFS= read -r line; do
-        record_warning "mise doctor: $line"
-      done <<< "$issues"
-    fi
+    ok "mise doctor completed without errors"
   fi
-
-  if $CHECK_ONLY; then
-    # In check mode, show what would be installed.
-    local missing
-    missing="$(mise ls --missing 2>/dev/null | awk '{print $1"@"$2}' || true)"
-    if [[ -n "$missing" ]]; then
-      while IFS= read -r tool; do
-        record_warning "Missing tool: $tool"
-      done <<< "$missing"
-    else
-      ok "All configured tools installed"
-    fi
+  local missing
+  if ! missing=$(mise ls --missing); then
+    record_error "mise ls --missing failed"
     return
   fi
-
-  # Apply: mise install is a no-op if everything is already installed.
-  local missing_tools
-  missing_tools="$(mise ls --missing 2>/dev/null | awk '{print $1}' | wc -l | tr -d ' ')"
-  if [[ "$missing_tools" -gt 0 ]]; then
-    info "Installing $missing_tools tool(s) — this may take several minutes on first run..."
+  if [[ -z "$missing" ]]; then
+    ok "All configured tools installed"
+    return
+  fi
+  if $CHECK_ONLY; then
+    record_warning "Missing tools: $missing"
+    return
   fi
   info "Running mise install..."
   mise install
@@ -697,12 +687,12 @@ step_tui_deps() {
 
   local tui_dir="$DOTFILES/scripts/tui"
 
-  if [[ ! -f "$tui_dir/package.json" ]]; then
-    info "No TUI package.json — skipping"
+  if [[ ! -f "$tui_dir/package.json" || ! -f "$tui_dir/package-lock.json" ]]; then
+    record_error "Missing TUI package manifest or lockfile"
     return
   fi
 
-  if [[ -d "$tui_dir/node_modules" ]]; then
+  if [[ -d "$tui_dir/node_modules" ]] && (cd "$tui_dir" && npm ls --omit=dev --all >/dev/null 2>&1); then
     ok "TUI dependencies installed"
     return
   fi
@@ -713,12 +703,12 @@ step_tui_deps() {
   fi
 
   if $CHECK_ONLY; then
-    record_warning "TUI dependencies not installed"
+    record_warning "TUI dependencies missing or invalid"
     return
   fi
 
-  info "Running npm install..."
-  (cd "$tui_dir" && npm install --production --silent)
+  info "Running npm ci..."
+  (cd "$tui_dir" && npm ci --omit=dev)
   record_applied "TUI dependencies installed"
 }
 
@@ -745,6 +735,17 @@ step_shell() {
     fi
   else
     record_error ".zshenv missing — PATH dedup and mise shims not configured"
+  fi
+
+  # Keep existing login integrations (e.g. OrbStack) intact.
+  local profile_line='(( $+functions[dotfiles_path] )) && dotfiles_path'
+  if ! grep -qFx "$profile_line" "$HOME/.zprofile" 2>/dev/null; then
+    if $CHECK_ONLY; then
+      record_warning "Login PATH priority missing in ~/.zprofile"
+    else
+      printf '\n%s\n' "$profile_line" >> "$HOME/.zprofile"
+      record_applied "Login PATH priority restored"
+    fi
   fi
 
   # .zshrc — must contain mise activate, starship init, and fzf integration.
@@ -880,223 +881,20 @@ step_macos_defaults() {
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 9. External SSD storage (MacMini)
-# Offloads user folders and dev tool data to an external NVMe SSD.
-# Creates target directories, symlinks home folders, and configures
-# per-tool storage paths. Skipped entirely when the volume is not mounted.
-# ─────────────────────────────────────────────────────────────────────────────
+# Storage is verified before configuring caches. Migration is never implicit.
 step_external_ssd() {
   section "External SSD"
 
-  # ── Resolve configured SSD path ────────────────────────────────────────────
-  # Prefer env var set by ~/.dotfiles.local; fall back to interactive prompt.
-  local volume="${DOTFILES_EXTERNAL_SSD:-}"
-
+  local volume="$DOTFILES_EXTERNAL_SSD" details
   if [[ -z "$volume" ]]; then
-    if ! $CHECK_ONLY && [[ -t 0 && -t 1 ]]; then
-      # Suggest available external volumes (everything under /Volumes except Macintosh HD)
-      local available_vols=()
-      # /Volumes/* names are macOS volume names (no newlines, controlled by user).
-      # shellcheck disable=SC2012
-      while IFS= read -r v; do
-        [[ "$v" != "/" && "$v" != "/System/Volumes"* ]] && available_vols+=("$v")
-      done < <(ls -d /Volumes/*/ 2>/dev/null | sed 's|/$||')
-
-      info "No external SSD configured (~/.dotfiles.local is missing DOTFILES_EXTERNAL_SSD)."
-      if [[ ${#available_vols[@]} -gt 0 ]]; then
-        info "Available volumes: ${available_vols[*]}"
-      fi
-      printf "  Enter external SSD mount path (leave empty to skip): "
-      local user_input
-      read -r user_input
-      user_input="${user_input%/}"  # strip trailing slash
-
-      if [[ -n "$user_input" ]]; then
-        volume="$user_input"
-        DOTFILES_EXTERNAL_SSD="$volume"
-        # Persist to local config
-        # Always double-quote on write — paths under /Volumes can contain spaces
-        # (e.g. "/Volumes/Macintosh HD"), and an unquoted assignment would split
-        # the value at the first space and break sourcing of ~/.dotfiles.local.
-        if [[ -f "$LOCAL_CONFIG" ]]; then
-          if grep -q "^DOTFILES_EXTERNAL_SSD=" "$LOCAL_CONFIG" 2>/dev/null; then
-            sed -i '' "s|^DOTFILES_EXTERNAL_SSD=.*|DOTFILES_EXTERNAL_SSD=\"$volume\"|" "$LOCAL_CONFIG"
-          else
-            printf 'DOTFILES_EXTERNAL_SSD="%s"\n' "$volume" >> "$LOCAL_CONFIG"
-          fi
-        else
-          printf '# Machine-local dotfiles config — do not commit this file\nDOTFILES_EXTERNAL_SSD="%s"\n' "$volume" > "$LOCAL_CONFIG"
-        fi
-        record_applied "External SSD configured: $volume (saved to ~/.dotfiles.local)"
-      else
-        info "Skipping external SSD — no path configured"
-        return
-      fi
-    else
-      info "No external SSD configured — skipping (set DOTFILES_EXTERNAL_SSD in ~/.dotfiles.local to enable)"
-      return
-    fi
-  fi
-
-  if [[ ! -d "$volume" ]]; then
-    info "Volume $volume not mounted — skipping"
+    info "No external SSD configured. Storage checks skipped."
     return
   fi
-
-  ok "Volume mounted at $volume"
-
-  # ── Target directories on the SSD ─────────────────────────────────────────
-  local ssd_dirs=(
-    "$volume/Home/Dev"
-    "$volume/Home/Documents"
-    "$volume/Home/Downloads"
-    "$volume/Home/Desktop"
-    "$volume/Home/Pictures"
-    "$volume/Home/Movies"
-    "$volume/Home/Music"
-    "$volume/Homebrew/Cache"
-    "$volume/playwright"
-    "$volume/mise"
-    "$volume/rustup"
-    "$volume/cargo"
-    "$volume/npm-cache"
-    "$volume/pnpm-store"
-    "$volume/DerivedData"
-  )
-
-  for dir in "${ssd_dirs[@]}"; do
-    if [[ ! -d "$dir" ]]; then
-      if $CHECK_ONLY; then
-        record_warning "Directory missing: $dir"
-        continue
-      fi
-      mkdir -p "$dir"
-      record_applied "Created $dir"
-    fi
-  done
-
-  # ── Acquire sudo if needed for home folder migration ────────────────────
-  local need_sudo=false
-  local sudo_cmd=(sudo -n)
-
-  for name in Dev Documents Downloads Desktop Pictures Movies Music; do
-    local link="$HOME/$name"
-    if [[ -d "$link" && ! -L "$link" ]]; then
-      need_sudo=true
-      break
-    fi
-  done
-
-  if ! $CHECK_ONLY && $need_sudo; then
-    if ! sudo -n true 2>/dev/null; then
-      if [[ -t 0 && -t 1 ]]; then
-        info "Admin authentication required to migrate home folders to SSD"
-        if ! sudo -v; then
-          record_error "Failed to acquire sudo credentials; cannot migrate home folders"
-          need_sudo=false
-        else
-          sudo_cmd=(sudo)
-        fi
-      else
-        record_error "Sudo auth not cached; run 'sudo -v' once, then re-run bootstrap"
-        need_sudo=false
-      fi
-    fi
+  if ! details=$(verify_storage); then
+    record_warning "$details"
+    return
   fi
-
-  # ── Home folder symlinks ──────────────────────────────────────────────────
-  local home_links=(
-    "Dev:$volume/Home/Dev"
-    "Documents:$volume/Home/Documents"
-    "Downloads:$volume/Home/Downloads"
-    "Desktop:$volume/Home/Desktop"
-    "Pictures:$volume/Home/Pictures"
-    "Movies:$volume/Home/Movies"
-    "Music:$volume/Home/Music"
-  )
-
-  for entry in "${home_links[@]}"; do
-    local name="${entry%%:*}"
-    local target="${entry##*:}"
-    local link="$HOME/$name"
-
-    # Already correct.
-    if [[ -L "$link" && "$(readlink "$link")" == "$target" ]]; then
-      ok "~/$name → $target"
-      continue
-    fi
-
-    # Local directory exists — needs migration.
-    if [[ -d "$link" && ! -L "$link" ]]; then
-      record_warning "~/$name is a local directory (not symlinked to SSD)"
-      if $CHECK_ONLY; then continue; fi
-
-      # Sync contents to SSD (idempotent — skips existing files).
-      info "Syncing ~/$name → $target ..."
-      rsync -ah "$link/" "$target/"
-
-      # Remove the local directory (requires sudo for macOS-protected folders).
-      if "${sudo_cmd[@]}" rm -rf "$link" 2>/dev/null; then
-        ln -s "$target" "$link"
-        record_applied "~/$name migrated and symlinked → $target"
-      else
-        record_error "~/$name: failed to remove local directory (grant Full Disk Access to Terminal)"
-      fi
-      continue
-    fi
-
-    # Symlink exists but wrong target.
-    if [[ -L "$link" ]]; then
-      record_warning "~/$name → $(readlink "$link") (wrong target)"
-      if $CHECK_ONLY; then continue; fi
-      ln -sf "$target" "$link"
-      record_applied "~/$name re-linked to $target"
-      continue
-    fi
-
-    # Does not exist — create symlink directly.
-    if $CHECK_ONLY; then
-      record_warning "~/$name not linked"
-      continue
-    fi
-    ln -s "$target" "$link"
-    record_applied "~/$name → $target"
-  done
-
-  # ── Dev tool symlinks ─────────────────────────────────────────────────────
-  local tool_links=(
-    ".npm:$volume/npm-cache"
-  )
-
-  for entry in "${tool_links[@]}"; do
-    local name="${entry%%:*}"
-    local target="${entry##*:}"
-    local link="$HOME/$name"
-
-    if [[ -L "$link" && "$(readlink "$link")" == "$target" ]]; then
-      ok "~/$name → $target"
-      continue
-    fi
-
-    if [[ -d "$link" && ! -L "$link" ]]; then
-      record_warning "~/$name is a local directory (not symlinked to SSD)"
-      if $CHECK_ONLY; then continue; fi
-      info "Syncing ~/$name → $target ..."
-      rsync -ah "$link/" "$target/"
-      rm -rf "$link"
-      ln -s "$target" "$link"
-      record_applied "~/$name migrated and symlinked → $target"
-      continue
-    fi
-
-    if $CHECK_ONLY; then
-      [[ ! -e "$link" ]] && record_warning "~/$name not linked"
-      continue
-    fi
-
-    [[ -L "$link" ]] && rm "$link"
-    ln -s "$target" "$link"
-    record_applied "~/$name → $target"
-  done
+  ok "Verified SSD mount, UUID and home links"
 
   # ── pnpm store ────────────────────────────────────────────────────────────
   if command -v pnpm &>/dev/null; then
@@ -1175,7 +973,12 @@ step_touchid_sudo() {
     info "sudo_local pam_tid line enabled? $sudo_local_enabled"
   fi
 
-  if $CHECK_ONLY; then return; fi
+  if $CHECK_ONLY; then
+    if [[ "$pam_present" == yes && "$sudo_local_enabled" != yes ]]; then
+      record_warning "Touch ID available but missing from sudo_local"
+    fi
+    return
+  fi
 
   local needs_sudo=false
   if [[ "$pam_present" == "yes" && ( "$sudo_local_exists" == "no" || "$sudo_local_enabled" == "no" ) ]]; then
@@ -1267,16 +1070,27 @@ step_drift_check() {
     return
   fi
 
-  if [[ -f "$plist_dst" ]] && cmp -s "$plist_src" "$plist_dst"; then
-    ok "Drift check agent installed (Mondays 10:00)"
+  local rendered
+  rendered=$(/usr/bin/python3 - "$plist_src" "$DOTFILES" "$HOME" <<'PYTHON'
+from pathlib import Path
+from sys import argv
+from xml.sax.saxutils import escape
+print(Path(argv[1]).read_text().replace("@DOTFILES@", escape(argv[2])).replace("@HOME@", escape(argv[3])), end="")
+PYTHON
+  )
+  if [[ -f "$plist_dst" ]] && cmp -s "$plist_dst" <(printf '%s\n' "$rendered") &&
+      launchctl print "gui/$(id -u)/com.dotfiles.drift-check" >/dev/null 2>&1; then
+    ok "Drift check agent loaded (Mondays 10:00)"
     return
   fi
-
-  record_warning "Drift check agent not installed or outdated"
+  record_warning "Drift check agent missing, outdated or unloaded"
   if $CHECK_ONLY; then return; fi
-
-  mkdir -p "$HOME/Library/LaunchAgents"
-  cp "$plist_src" "$plist_dst"
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/.local/share/dotfiles"
+  local tmp
+  tmp=$(mktemp "$plist_dst.XXXXXX")
+  printf '%s\n' "$rendered" > "$tmp"
+  plutil -lint "$tmp" >/dev/null
+  mv "$tmp" "$plist_dst"
 
   # Unload old version if loaded, then load new one.
   launchctl bootout "gui/$(id -u)/com.dotfiles.drift-check" 2>/dev/null || true
@@ -1288,6 +1102,14 @@ step_drift_check() {
 # Summary
 # ─────────────────────────────────────────────────────────────────────────────
 print_summary() {
+  if $JSON; then
+    /usr/bin/python3 - "${#ERRORS[@]}" ${ERRORS[@]+"${ERRORS[@]}"} ${WARNINGS[@]+"${WARNINGS[@]}"} >&3 <<'PYTHON'
+import json, sys
+n = int(sys.argv[1])
+print(json.dumps(dict(errors=sys.argv[2:2+n], warnings=sys.argv[2+n:])))
+PYTHON
+    trap - EXIT
+  fi
   printf "\n${BOLD}── summary${RESET}\n"
 
   if [[ ${#APPLIED[@]} -gt 0 ]]; then
@@ -1311,7 +1133,7 @@ print_summary() {
   if [[ ${#APPLIED[@]} -eq 0 && ${#WARNINGS[@]} -eq 0 ]]; then
     printf "  ${GREEN}Everything is clean. Nothing to do.${RESET}\n"
   elif $CHECK_ONLY; then
-    printf "  Run ${BOLD}./bootstrap.sh${RESET} to apply fixes.\n"
+    printf "  Review the warnings before applying changes.\n"
   else
     printf "  ${GREEN}Done.${RESET} Open a new terminal to activate the environment.\n"
   fi
@@ -1330,6 +1152,12 @@ main() {
     printf "   Mode:     ${GREEN}apply${RESET}\n"
   fi
 
+  if ! $CHECK_ONLY && [[ -n "$DOTFILES_EXTERNAL_SSD" ]]; then
+    export MISE_DATA_DIR="$DOTFILES_EXTERNAL_SSD/mise"
+  fi
+  if ! $CHECK_ONLY; then
+    export PATH="${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims:$PATH"
+  fi
   step_xcode
   step_homebrew
   step_brewbundle
@@ -1345,7 +1173,19 @@ main() {
   step_drift_check
 
   print_summary
+  if $STRICT && (( ${#WARNINGS[@]} )); then exit 2; fi
 }
+
+cd "$DOTFILES"
+if [[ -n "$DOTFILES_EXTERNAL_SSD" ]] && ! details=$(verify_volume); then
+  if $CHECK_ONLY; then
+    record_warning "$details. Tool checks skipped."
+    print_summary
+    exit 2
+  fi
+  printf '%s\n' "$details" >&2
+  exit 1
+fi
 
 # Recovery runs before regular provisioning creates files the profile restores.
 if [[ "${1:-}" == --profile ]]; then

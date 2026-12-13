@@ -3,12 +3,12 @@
 import json
 import subprocess
 import datetime
-import sys
+import tempfile
 from pathlib import Path
 
 
 def get_versions(cmd):
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=True)
     versions = {}
     for line in result.stdout.strip().split("\n"):
         if line:
@@ -28,7 +28,13 @@ def main():
 
     dotfiles = Path(__file__).resolve().parent.parent
     lockfile = dotfiles / "Brewfile.lock.json"
-    lockfile.write_text(json.dumps(lock, indent=2) + "\n")
+    if lockfile.exists():
+        previous = json.loads(lockfile.read_text())
+        if all(previous.get(k) == lock[k] for k in ("formulae", "casks")):
+            return
+    with tempfile.NamedTemporaryFile(mode="w", dir=dotfiles, delete=False) as tmp:
+        tmp.write(json.dumps(lock, indent=2) + "\n")
+    Path(tmp.name).replace(lockfile)
     print(f"Written {lockfile}")
 
 

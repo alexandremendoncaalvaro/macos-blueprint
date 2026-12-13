@@ -7,7 +7,7 @@ import { packagesMenu } from './packages.js';
 import { cleanupMenu } from './cleanup.js';
 import { updateAll } from './update.js';
 import { devMenu } from './dev.js';
-import { run, runLive, hasBin } from './exec.js';
+import { runLive, hasBin } from './exec.js';
 import { DOTFILES } from './config.js';
 
 async function main() {
@@ -70,25 +70,23 @@ async function main() {
 
       case 'status':
         console.log();
-        await runLive(`"${DOTFILES}/bootstrap.sh" --check`);
+        await runLive(`${DOTFILES}/scripts/dotfiles.sh`, ['check']);
         console.log();
         break;
 
       case 'sync': {
-        const ok = await p.confirm({ message: 'Apply all bootstrap fixes?' });
+        const ok = await p.confirm({ message: 'Reconcile settings and missing packages?' });
         if (p.isCancel(ok) || !ok) break;
         console.log();
-        await runLive(`"${DOTFILES}/bootstrap.sh"`);
+        await runLive(`${DOTFILES}/scripts/dotfiles.sh`, ['sync']);
         console.log();
         break;
       }
 
       case 'push': {
-        const s = p.spinner();
-        s.start('Pushing to remote');
-        const out = run(`cd "${DOTFILES}" && git push 2>&1`, { timeout: 30_000 });
-        s.stop('Pushed');
-        if (out) p.log.info(out);
+        const code = await runLive(`${DOTFILES}/scripts/dotfiles.sh`, ['push']);
+        if (code !== 0) p.log.error('Push failed');
+        else p.log.success('Pushed');
         break;
       }
     }

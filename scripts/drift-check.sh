@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
 # drift-check.sh — detect configuration drift from dotfiles
 #
@@ -7,31 +7,38 @@
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-DOTFILES="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DOTFILES="$(cd "$(/usr/bin/dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG_DIR="$HOME/.local/share/dotfiles"
 LOG_FILE="$LOG_DIR/drift-check.log"
 mkdir -p "$LOG_DIR"
 
-# Homebrew must be on PATH for non-interactive shells.
-eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null || true)"
+cd "$DOTFILES"
+status=0
+report=$(/bin/zsh -lc 'exec "$1" --check --json' drift "$DOTFILES/bootstrap.sh") || status=$?
+counts=$(/usr/bin/python3 - "$LOG_FILE" "$status" 3<<< "$report" <<'PYTHON'
+import datetime, json, os, sys
 
-# Run bootstrap in check mode and capture output.
-output=$("$DOTFILES/bootstrap.sh" --check 2>&1) || true
-
-# Count warnings and errors (strip ANSI codes).
-# shellcheck disable=SC2001 # ANSI escape stripping needs a regex.
-clean=$(echo "$output" | sed 's/\x1b\[[0-9;]*m//g')
-warnings=$(echo "$clean" | grep -c '  !  ' || true)
-errors=$(echo "$clean" | grep -c '  ✗  ' || true)
+try:
+    result = json.load(os.fdopen(3))
+    warnings, errors = result["warnings"], result["errors"]
+    if not all(isinstance(group, list) and all(isinstance(v, str) for v in group)
+               for group in (warnings, errors)):
+        raise ValueError()
+except (ValueError, KeyError, TypeError):
+    warnings, errors = [], ["Invalid diagnostic report"]
+if int(sys.argv[2]) and not errors:
+    errors.append("Diagnostic exited without reporting its failure")
+with open(sys.argv[1], "a") as log:
+    print(datetime.datetime.now().strftime("── %Y-%m-%d %H:%M:%S ──"), file=log)
+    print(f"Warnings: {len(warnings)} | Errors: {len(errors)}", file=log)
+    for message in warnings + errors:
+        print("  " + message, file=log)
+    print(file=log)
+print(len(warnings), len(errors))
+PYTHON
+)
+read -r warnings errors <<< "$counts"
 total=$((warnings + errors))
-
-# Log the result.
-{
-  echo "── $(date '+%Y-%m-%d %H:%M:%S') ──"
-  echo "Warnings: $warnings | Errors: $errors"
-  echo "$clean" | grep -E '  [!✗]  ' || true
-  echo ""
-} >> "$LOG_FILE"
 
 # Trim log to last 500 lines.
 if [[ $(wc -l < "$LOG_FILE") -gt 500 ]]; then
@@ -40,7 +47,8 @@ fi
 
 # Notify if drift detected.
 if [[ $total -gt 0 ]]; then
-  osascript -e "display notification \"$total issue(s) found. Run ./bootstrap.sh to fix.\" with title \"dotfiles drift\" subtitle \"$warnings warning(s), $errors error(s)\""
+  osascript -e "display notification \"$total issue(s) found. Review mac check.\" with title \"dotfiles drift\" subtitle \"$warnings warning(s), $errors error(s)\""
 fi
 
+if (( errors )); then exit 1; fi
 exit 0

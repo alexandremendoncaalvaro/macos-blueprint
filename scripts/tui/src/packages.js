@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runLive } from './exec.js';
 import { DOTFILES, BREWFILE } from './config.js';
 
-const MAC = `"${DOTFILES}/scripts/dotfiles.sh"`;
+const MAC = `${DOTFILES}/scripts/dotfiles.sh`;
 
 export async function packagesMenu() {
   while (true) {
@@ -49,7 +49,7 @@ async function addPackage() {
 
   console.log();
   p.log.step(`Installing ${pc.cyan(name.trim())}...`);
-  const code = await runLive(`${MAC} add ${name.trim()} ${type}`.trim());
+  const code = await runLive(MAC, ['add', name.trim(), type].filter(Boolean));
   console.log();
 
   if (code === 0) {
@@ -83,7 +83,7 @@ async function removePackage() {
 
   console.log();
   p.log.step(`Removing ${pc.red(selected)}...`);
-  const code = await runLive(`${MAC} remove ${selected}`);
+  const code = await runLive(MAC, ['remove', selected]);
   console.log();
 
   if (code === 0) {
@@ -95,7 +95,7 @@ async function removePackage() {
 
 async function listPackages() {
   console.log();
-  await runLive(`${MAC} list`);
+  await runLive(MAC, ['list']);
   console.log();
 }
 
